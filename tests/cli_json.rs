@@ -2101,3 +2101,24 @@ fn diff_fast_forwards_local_main_when_another_branch_is_checked_out() {
     assert_eq!(project.base_rev("main"), tip);
     assert_eq!(project.base_rev("HEAD"), project.base_rev("elsewhere"));
 }
+
+#[test]
+fn new_branches_from_the_current_origin_tip_and_fast_forwards_local_main() {
+    require_tmux_installed();
+    let project = Project::with_base_clone();
+    let stale = project.base_rev("main");
+    let tip = project.advance_origin("upstream", 3);
+    let name = unique("fresh");
+
+    let json = json_success(&project.skulk(&["new", &name]));
+
+    assert_eq!(project.base_rev(&format!("skulk-{name}")), tip);
+    assert_eq!(json["base"], "origin/main");
+    assert_eq!(json["base_sha"], tip.as_str());
+    assert_eq!(
+        json["base_updated"],
+        serde_json::json!({ "from": stale, "to": tip })
+    );
+    assert_eq!(project.base_rev("main"), tip, "local main fast-forwarded");
+    assert_eq!(json["warnings"], serde_json::json!([]));
+}

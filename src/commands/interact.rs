@@ -604,18 +604,9 @@ mod tests {
     use crate::submit::probe_frame;
     use crate::testutil::PrivateTmux;
     use crate::testutil::{
-        MOCK_BASE_SHA, MockSsh, assert_err, mock_base_sync, ssh_err, ssh_ok, test_config,
-        test_config_json,
+        MOCK_BASE_SHA, MockSsh, assert_err, mock_base, mock_base_sync, ssh_err, ssh_ok,
+        test_config, test_config_json,
     };
-
-    fn mock_sync() -> BaseSync {
-        BaseSync {
-            base: "origin/main".into(),
-            sha: MOCK_BASE_SHA.into(),
-            updated: None,
-            warnings: vec![],
-        }
-    }
 
     #[test]
     fn connect_command_generates_tmux_attach() {
@@ -1589,7 +1580,7 @@ mod tests {
     fn json_git_log_result_parses_records_in_order() {
         let out = "aaa\u{1f}a\u{1f}2026-01-01T00:00:00+00:00\u{1f}2026-01-02T00:00:00+00:00\u{1f}Ann\u{1f}say \"hi\" é\0\
                    bbb\u{1f}b\u{1f}2025-01-01T00:00:00+00:00\u{1f}2025-01-01T00:00:00+00:00\u{1f}Bob\u{1f}first\0";
-        let v = json_git_log_result("feat", &mock_sync(), out).expect("parses");
+        let v = json_git_log_result("feat", &mock_base(), out).expect("parses");
         assert_eq!(v["v"], 1);
         assert_eq!(v["agent"], "feat");
         assert_eq!(v["base"], "origin/main");
@@ -1605,7 +1596,7 @@ mod tests {
     #[test]
     fn json_git_log_result_keeps_subject_containing_the_separator() {
         let out = "aaa\u{1f}a\u{1f}t1\u{1f}t2\u{1f}Ann\u{1f}one\u{1f}two\u{1f}\u{1f}three\0";
-        let v = json_git_log_result("feat", &mock_sync(), out).expect("parses");
+        let v = json_git_log_result("feat", &mock_base(), out).expect("parses");
         assert_eq!(v["commits"][0]["subject"], "one\u{1f}two\u{1f}\u{1f}three");
         assert_eq!(v["commits"][0]["author"], "Ann");
     }
@@ -1613,20 +1604,20 @@ mod tests {
     #[test]
     fn json_git_log_result_accepts_an_empty_subject() {
         let out = "aaa\u{1f}a\u{1f}t1\u{1f}t2\u{1f}Ann\u{1f}\0";
-        let v = json_git_log_result("feat", &mock_sync(), out).expect("parses");
+        let v = json_git_log_result("feat", &mock_base(), out).expect("parses");
         assert_eq!(v["commits"][0]["subject"], "");
         assert_eq!(v["commits"][0]["author"], "Ann");
     }
 
     #[test]
     fn json_git_log_result_is_empty_for_no_output() {
-        let v = json_git_log_result("feat", &mock_sync(), "").expect("parses");
+        let v = json_git_log_result("feat", &mock_base(), "").expect("parses");
         assert_eq!(v["commits"], serde_json::json!([]));
     }
 
     #[test]
     fn json_git_log_result_rejects_record_with_too_few_fields() {
-        assert!(json_git_log_result("feat", &mock_sync(), "only\u{1f}two\0").is_err());
+        assert!(json_git_log_result("feat", &mock_base(), "only\u{1f}two\0").is_err());
     }
 
     #[test]
@@ -1784,7 +1775,7 @@ mod tests {
     #[test]
     fn diff_json_mode_emits_agent_and_diff_string() {
         let raw = "diff --git a/foo b/foo\n+added line\n-removed line";
-        let result = json_diff_result("my-agent", raw, &mock_sync());
+        let result = json_diff_result("my-agent", raw, &mock_base());
         assert_eq!(result["agent"], "my-agent");
         assert_eq!(result["diff"], raw);
     }
@@ -1797,7 +1788,7 @@ mod tests {
                 kind: WarningKind::Fetch,
                 message: "fetching origin/main failed".into(),
             }],
-            ..mock_sync()
+            ..mock_base()
         };
 
         let result = json_diff_result("my-agent", "", &sync);

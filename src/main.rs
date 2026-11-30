@@ -869,9 +869,10 @@ mod tests {
         let ssh = MockSsh::new(vec![
             Ok("exists".into()),
             Ok(mock_empty_inventory()),
-            ssh_ok(), // worktree
-            ssh_ok(), // tmux create
-            ssh_ok(), // clear stale stored prompt (no prompt provided)
+            mock_base_sync(), // fetch origin/main
+            ssh_ok(),         // worktree
+            ssh_ok(),         // tmux create
+            ssh_ok(),         // clear stale stored prompt (no prompt provided)
         ]);
         let cli = Cli {
             no_color: true,
@@ -1088,6 +1089,7 @@ mod tests {
             Ok(r#"{"title":"T","body":"B","comments":[]}"#.into()),
             Ok("exists".into()),
             Ok(mock_empty_inventory()),
+            mock_base_sync(),                       // fetch origin/main
             ssh_ok(),                               // worktree
             ssh_ok(),                               // tmux create
             ssh_ok(),                               // persist prompt
@@ -1122,6 +1124,7 @@ mod tests {
         let ssh = MockSsh::new(vec![
             Ok("exists".into()),
             Ok(mock_empty_inventory()),
+            mock_base_sync(),                       // fetch origin/main
             ssh_ok(),                               // worktree
             ssh_ok(),                               // tmux create
             ssh_ok(),                               // persist prompt
@@ -1440,6 +1443,7 @@ mod tests {
             Ok(mock_inventory_single_agent("skulk-task")), // inv for name derivation
             Ok("exists".into()),                           // base clone check
             Ok(mock_inventory_single_agent("skulk-task")), // inv inside create
+            mock_base_sync(),                              // fetch origin/main
             ssh_ok(),                                      // worktree
             ssh_ok(),                                      // tmux create
             ssh_ok(),                                      // persist prompt
