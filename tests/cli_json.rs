@@ -2122,3 +2122,31 @@ fn new_branches_from_the_current_origin_tip_and_fast_forwards_local_main() {
     assert_eq!(project.base_rev("main"), tip, "local main fast-forwarded");
     assert_eq!(json["warnings"], serde_json::json!([]));
 }
+
+#[test]
+fn ship_describes_only_the_branch_diff_when_local_main_is_behind() {
+    let (project, _) = Project::with_stale_main_and_agent("feat");
+    let bin = project.home().join(".local/bin");
+    std::fs::create_dir_all(&bin).expect("create ~/.local/bin");
+    let claude = bin.join("claude");
+    std::fs::write(
+        &claude,
+        "#!/bin/sh\ncat > \"$HOME/claude-input\"\nprintf 'Title\\n\\nBody\\n'\n",
+    )
+    .expect("write claude stub");
+    make_executable(&claude);
+    let gh = bin.join("gh");
+    std::fs::write(&gh, "#!/bin/sh\necho https://example.test/pull/1\n").expect("write gh stub");
+    make_executable(&gh);
+
+    let json = json_success(&project.skulk(&["ship", "feat"]));
+
+    assert_eq!(json["pr_url"], "https://example.test/pull/1");
+    assert_eq!(json["base"], "origin/main");
+    let input = std::fs::read_to_string(project.home().join("claude-input")).expect("claude input");
+    assert!(input.contains("agent-feat.txt"), "{input}");
+    assert!(
+        !input.contains("upstream-"),
+        "upstream changes leaked: {input}"
+    );
+}

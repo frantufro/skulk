@@ -1534,6 +1534,7 @@ mod tests {
         let cfg = test_config();
         let ssh = MockSsh::new(vec![
             ssh_ok(),                                   // precheck
+            mock_base_sync(),                           // fetch origin/main
             ssh_ok(),                                   // push
             Ok("https://github.com/x/y/pull/1".into()), // gh pr create
         ]);
