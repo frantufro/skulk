@@ -70,27 +70,30 @@ pub(crate) const DESCRIPTION_PROMPT: &str = "Read the git diff on stdin and writ
 
 /// Build the SSH command that generates the PR description and opens the PR.
 ///
-/// One round-trip: pipes `git diff` into `claude -p`, splits the resulting file
-/// into title (line 1) and body (line 3+), validates both are present and the
-/// title isn't a code fence, then invokes `gh pr create`. The temp directory
-/// is removed on any exit (success, failure, abort) via an `EXIT` trap.
+/// One round-trip: writes `git diff` to a temp file, feeds it to `claude -p`,
+/// splits the resulting file into title (line 1) and body (line 3+), validates
+/// both are present and the title isn't a code fence, then invokes `gh pr
+/// create`. The temp directory is removed on any exit (success, failure,
+/// abort) via an `EXIT` trap. `base` is the fetched `origin/<default_branch>`
+/// sha from [`base::sync_base`].
 ///
-/// `set -o pipefail` ensures a `git diff` failure (e.g. unknown revision) is
-/// surfaced rather than masked by `claude -p` exiting 0 on empty stdin.
-/// `set -e` aborts immediately on any failed step. Both require bash, zsh,
-/// ksh, or POSIX-2024 dash -- universal on developer servers. `base` is the
-/// fetched `origin/<default_branch>` sha from [`base::sync_base`].
+/// The diff goes through a file rather than a pipe so that `set -e` alone
+/// stops on a failing `git diff` (e.g. unknown revision), instead of `claude
+/// -p` writing a description of an empty diff. That keeps the script plain
+/// POSIX sh: `set -o pipefail` is missing from older dash, the `/bin/sh` of
+/// Debian and Ubuntu, which is what runs it in localhost mode.
 pub(crate) fn ship_command(name: &str, base: &str, cfg: &Config) -> String {
     let base_path = &cfg.base_path;
     let default_branch = &cfg.default_branch;
     let branch = AgentRef::new(name, cfg).branch_name();
     let prompt = DESCRIPTION_PROMPT;
     format!(
-        "set -e; set -o pipefail; \
+        "set -e; \
          PATH=\"$HOME/.local/bin:$PATH\"; \
          cd {base_path}; \
          T=$(mktemp -d); trap 'rm -rf \"$T\"' EXIT; \
-         git diff {base}...{branch} | claude -p '{prompt}' > \"$T/desc\"; \
+         git diff {base}...{branch} > \"$T/diff\"; \
+         claude -p '{prompt}' < \"$T/diff\" > \"$T/desc\"; \
          head -n 1 \"$T/desc\" > \"$T/title\"; \
          tail -n +3 \"$T/desc\" > \"$T/body\"; \
          [ -s \"$T/title\" ] || {{ echo 'claude returned no title' >&2; exit 1; }}; \
@@ -298,14 +301,13 @@ mod tests {
     }
 
     #[test]
-    fn ship_command_sets_pipefail() {
-        // Without pipefail, a failing `git diff` is masked by claude exiting 0
-        // on empty stdin, producing a hallucinated PR description.
+    fn ship_command_avoids_shell_options_older_dash_lacks() {
         let cfg = test_config();
         let cmd = ship_command("feat", "abc1234", &cfg);
+        assert!(!cmd.contains("pipefail"), "{cmd}");
         assert!(
-            cmd.contains("set -o pipefail"),
-            "ship_command must set pipefail: {cmd}"
+            !cmd.contains("| claude"),
+            "a pipe would hide git diff's status: {cmd}"
         );
     }
 
@@ -338,7 +340,11 @@ mod tests {
     fn ship_command_pipes_diff_to_claude() {
         let cfg = test_config();
         let cmd = ship_command("feat", "abc1234", &cfg);
-        assert!(cmd.contains("git diff abc1234...skulk-feat | claude -p"));
+        assert!(
+            cmd.contains("git diff abc1234...skulk-feat > \"$T/diff\";"),
+            "{cmd}"
+        );
+        assert!(cmd.contains("< \"$T/diff\" > \"$T/desc\""), "{cmd}");
     }
 
     #[test]
@@ -677,5 +683,133 @@ mod tests {
         ]);
         let result = cmd_ship(&ssh, "feat", &cfg);
         assert!(result.is_ok(), "human mode must still succeed: {result:?}");
+    }
+
+    // ── ship_command under a POSIX sh ─────────────────────────────────────
+
+    /// Runs the real script with `dash` (the `/bin/sh` of Debian and Ubuntu)
+    /// where installed, else `/bin/sh`, against a throwaway base clone and
+    /// stub `claude` / `gh` in `$HOME/.local/bin`.
+    struct ShipRun {
+        root: std::path::PathBuf,
+    }
+
+    impl ShipRun {
+        fn new() -> Self {
+            let root = crate::testutil::unique_temp_path("skulk-ship");
+            let base = root.join("base");
+            let bin = root.join("home/.local/bin");
+            std::fs::create_dir_all(&base).unwrap();
+            std::fs::create_dir_all(&bin).unwrap();
+            git(&base, &["init", "-q", "-b", "main"]);
+            git(&base, &["commit", "-q", "--allow-empty", "-m", "initial"]);
+            git(&base, &["checkout", "-q", "-b", "skulk-feat"]);
+            std::fs::write(base.join("feature.txt"), "feature\n").unwrap();
+            git(&base, &["add", "feature.txt"]);
+            git(&base, &["commit", "-q", "-m", "feature"]);
+            git(&base, &["checkout", "-q", "main"]);
+            stub(
+                &bin.join("claude"),
+                "cat > \"$HOME/claude-input\"\nprintf 'Title\\n\\nBody\\n'\n",
+            );
+            stub(
+                &bin.join("gh"),
+                "echo \"$@\" > \"$HOME/gh-args\"\necho https://example.test/pull/1\n",
+            );
+            Self { root }
+        }
+
+        fn shell() -> &'static str {
+            let has_dash = std::process::Command::new("dash")
+                .args(["-c", "exit 0"])
+                .status()
+                .is_ok_and(|s| s.success());
+            if has_dash { "dash" } else { "/bin/sh" }
+        }
+
+        fn run(&self, base: &str) -> std::process::Output {
+            let cfg = Config {
+                base_path: self.root.join("base").to_string_lossy().into_owned(),
+                ..test_config()
+            };
+            std::process::Command::new(Self::shell())
+                .arg("-c")
+                .arg(ship_command("feat", base, &cfg))
+                .env("HOME", self.root.join("home"))
+                .output()
+                .unwrap()
+        }
+
+        fn main_sha(&self) -> String {
+            git(&self.root.join("base"), &["rev-parse", "main"])
+        }
+
+        fn home_file(&self, name: &str) -> Option<String> {
+            std::fs::read_to_string(self.root.join("home").join(name)).ok()
+        }
+    }
+
+    impl Drop for ShipRun {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.root);
+        }
+    }
+
+    fn git(dir: &std::path::Path, args: &[&str]) -> String {
+        let out = std::process::Command::new("git")
+            .args([
+                "-c",
+                "user.name=skulk-test",
+                "-c",
+                "user.email=t@example.com",
+            ])
+            .args(args)
+            .current_dir(dir)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    }
+
+    fn stub(path: &std::path::Path, body: &str) {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::write(path, format!("#!/bin/sh\n{body}")).unwrap();
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    #[test]
+    fn ship_command_runs_under_posix_sh() {
+        let run = ShipRun::new();
+
+        let out = run.run(&run.main_sha());
+
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&out.stdout).trim(),
+            "https://example.test/pull/1"
+        );
+        let input = run.home_file("claude-input").expect("claude ran");
+        assert!(input.contains("+feature"), "{input}");
+        let gh_args = run.home_file("gh-args").expect("gh ran");
+        assert!(gh_args.contains("--title Title"), "{gh_args}");
+    }
+
+    #[test]
+    fn ship_command_under_posix_sh_stops_when_git_diff_fails() {
+        let run = ShipRun::new();
+
+        let out = run.run("0000000000000000000000000000000000000000");
+
+        assert!(!out.status.success());
+        assert_eq!(run.home_file("claude-input"), None, "claude must not run");
+        assert_eq!(run.home_file("gh-args"), None, "no PR from an empty diff");
     }
 }
