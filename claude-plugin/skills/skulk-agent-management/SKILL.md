@@ -131,7 +131,7 @@ skulk disconnect <name>
 ### 4. Review Agent Work
 
 ```bash
-# See what changed (full diff against default branch)
+# See what changed (full diff against a freshly fetched origin/<default_branch>)
 skulk diff <name>
 
 # Summary of files changed

@@ -86,7 +86,7 @@ default_branch = "main"
 | `session_prefix` | Prefix for tmux sessions and git branches |
 | `base_path` | Path to the main git clone on the remote |
 | `worktree_base` | Directory where agent worktrees are created |
-| `default_branch` | Branch that new worktrees are based on (default: `main`) |
+| `default_branch` | Branch on `origin` that new worktrees start from and `diff`, `git-log` and `ship` compare against (default: `main`) |
 | `harness` | Agent harness to use: `claude` (default) or `opencode` |
 
 The config file is searched upward from your current directory, so you can place it at your project root.
@@ -204,7 +204,7 @@ skulk gc --dry-run
 | **Setup** | |
 | `skulk init` | Interactive setup wizard — generates config and optionally provisions the remote server |
 | `skulk doctor` | Health check — verify SSH, tools, base clone, and worktree directory |
-| `skulk pull` | Update the base clone (`git pull --ff-only`) |
+| `skulk pull` | Fetch and fast-forward the base clone's default branch; refuses, and says why, when it can't fast-forward |
 | **Create** | |
 | `skulk new <name>` | Create a new agent with its own worktree (`--from`, `--github`, `--model`, `--claude-args`, `--remote-control`) |
 | **Observe** | |
@@ -222,8 +222,8 @@ skulk gc --dry-run
 | `skulk exec <name> -- <cmd> [args…]` | Run a one-off command (e.g. `bin/rails db:migrate`) in the agent's worktree with its session's environment (`SKULK_*`, the worktree's `.env`, and the `env` of `.claude/settings.local.json`). Each argument reaches the command verbatim, and `.env` is read as `KEY=VALUE` data, not run as shell code. Output streams and skulk exits with the command's code (a failure to reach the host or to start the command is reported as a skulk error, exit 1, instead); `--json` returns `{"v":1,"agent","exit_code","timed_out","stdout","stderr","stdout_truncated","stderr_truncated"}` with each stream capped at 1 MiB, and a failing command is not a skulk error. `--timeout <secs>` kills the command and its children (TERM, then KILL within 5s if any survive) and reports exit code 124. Needs `bash` on the remote |
 | `skulk restart-window <name> <window>` | Restart one window of the agent's session (e.g. the dev server in `server`) with the command it was created with — see [Init Hook](#per-agent-setup-init-hook) |
 | **Review** | |
-| `skulk diff <name>` | Show git diff against the default branch (`--stat`, `--name-only`) |
-| `skulk git-log <name>` | Show commits on the agent's branch not in the default branch; `--json` adds per-commit details, `--limit N` caps them |
+| `skulk diff <name>` | Show git diff against `origin/<default_branch>` (`--stat`, `--name-only`) |
+| `skulk git-log <name>` | Show commits on the agent's branch not in `origin/<default_branch>`; `--json` adds per-commit details, `--limit N` caps them |
 | `skulk transcript <name>` | Dump full tmux scrollback (`--output` to write to a file) |
 | **Ship** | |
 | `skulk push <name>` | Push the agent's branch to origin |
@@ -367,7 +367,8 @@ skulk init ──────SSH──►  Tests connectivity
                          Clones repo to base_path
                          Creates worktree_base directory
 
-skulk new auth ──SSH──►  git worktree add <worktree_base>/<prefix>auth
+skulk new auth ──SSH──►  git fetch origin <default_branch>
+                         git worktree add <worktree_base>/<prefix>auth origin/<default_branch>
                          tmux new-session -d -s <prefix>auth
                          (starts claude in the worktree)
 
@@ -477,19 +478,21 @@ result could not be encoded; it never reaches stdout).
 |---------|-------------------------------|
 | `list` | `agents`: array of `{name, status, branch, uptime_secs, session_created_epoch, url, idle_since}` |
 | `status` | `name`, `status`, `branch`, `uptime_secs`, `session_created_epoch`, `queried_at`, `url`, `idle_since` |
-| `new`, `replay` | `ok`, `agent`, `branch`, `session`, `worktree`, `harness`, `model`, `remote_control`, `prompt` (`delivered` / `not_submitted` / `failed` / `none`), `warnings` |
+| `new`, `replay` | `ok`, `agent`, `branch`, `session`, `worktree`, `harness`, `model`, `remote_control`, `prompt` (`delivered` / `not_submitted` / `failed` / `none`), `warnings`, plus the [base fields](#the-base-branch) |
 | `send` | `ok`, `agent`, `prompt` (`delivered` / `not_submitted`) |
 | `restart` | `ok`, `agent`, `branch`, `session`, `worktree`, `harness`, `model`, `remote_control` |
 | `archive` | `ok`, `agent`, `branch`, `worktree`, `reason`, `warnings` |
 | `destroy` | `ok`, `agent`, `cleaned`: list of `session` / `worktree` / `branch` |
 | `destroy-all` | `ok`, `agents`: names of the destroyed agents |
 | `push` | `ok`, `agent`, `branch`, `remote`, `output` |
-| `pull` | `ok`, `base_path`, `branch`, `force`, `output` |
-| `ship` | `ok`, `agent`, `pr_url` |
+| `pull` | `ok`, `base_path`, `branch`, `force`, `output`; without `--force`, also `base`, `base_sha`, `base_updated` |
+| `ship` | `ok`, `agent`, `pr_url`, `warnings`, plus the [base fields](#the-base-branch) |
 | `put` | `ok`, `agent`, `path` (absolute path of the file on the remote) |
 | `get` | `agent`, `files` (array of `path` relative to the worktree and `bytes`), `dest` (absolute local path, `null` with `--list`) |
 | `wait` | `ok`, `agent`, `status`, or `reason` on timeout |
-| `gc`, `logs`, `diff`, `restart-window` | command-specific fields |
+| `diff` | `agent`, `diff`, `warnings`, plus the [base fields](#the-base-branch) |
+| `git-log` | `agent`, `commits`, `warnings`, plus the [base fields](#the-base-branch) |
+| `gc`, `logs`, `restart-window` | command-specific fields |
 
 `idle_since` in `list` and `status` is when an idle agent went idle, as a UTC
 timestamp such as `2026-11-24T10:31:02Z`, and `null` for an agent that is not
@@ -515,6 +518,27 @@ and the prompt text is still in its input box. To recover:
   Clear the box first (attach and press Ctrl+C in Claude Code).
 - For a new agent, you can also start over: `skulk destroy <name>`, then
   `skulk new` again or `skulk replay <name>` (stored prompts outlive `destroy`).
+
+### The base branch
+
+`new`, `replay`, `diff`, `git-log` and `ship` first run `git fetch origin
+<default_branch>` in the base clone, then use `origin/<default_branch>` as the
+base: new agents branch from it, and diffs and logs compare against it. A fetch
+from the last 30 seconds is reused, so `diff --stat` then `diff` fetches once.
+If the fetch fails or takes more than 15 seconds, the command carries on with
+the last fetched `origin/<default_branch>` and adds a warning. It never falls
+back to the local branch.
+
+While at it, they fast-forward the base clone's local `<default_branch>` when
+it is behind. They leave it alone, with a warning, when it has commits of its
+own, has uncommitted changes while checked out, or is checked out in another
+worktree; another command already updating it is skipped silently. `skulk
+pull` does the same, but always fetches and fails instead of warning.
+
+The base fields in JSON results are `base` (the ref used, e.g.
+`"origin/main"`), `base_sha` (the commit it pointed at), and `base_updated`
+(`{"from": "<sha>", "to": "<sha>"}` when the local branch was fast-forwarded,
+otherwise `null`). Warnings go in `warnings`, and on stderr in human mode.
 
 ### Health checks (`skulk doctor`)
 

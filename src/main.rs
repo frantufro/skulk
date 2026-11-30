@@ -180,7 +180,7 @@ pub(crate) enum Commands {
 
     /// Show git diff between the default branch and an agent's branch
     ///
-    /// Runs `git diff <default_branch>...<session_prefix><name>` on the remote.
+    /// Runs `git diff origin/<default_branch>...<session_prefix><name>` on the remote.
     /// Useful for reviewing an agent's changes without attaching.
     Diff {
         /// Agent name
@@ -364,7 +364,7 @@ pub(crate) enum Commands {
 
     /// Show `git log` of commits on an agent's branch not in the default branch
     ///
-    /// Runs `git log <default_branch>..<session_prefix><name> --oneline` on the remote.
+    /// Runs `git log origin/<default_branch>..<session_prefix><name> --oneline` on the remote.
     /// Named `git-log` (not `log`) to avoid collision with `logs`, which shows tmux output.
     ///
     /// With --json, prints each commit's sha, subject, author and timestamps,
