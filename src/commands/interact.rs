@@ -735,7 +735,7 @@ mod tests {
         let calls = ssh.calls();
         assert_eq!(calls.len(), 2);
         assert!(
-            calls[0].contains("git fetch -q origin main"),
+            calls[0].contains("git fetch -q origin \"$B\""),
             "{}",
             calls[0]
         );
@@ -1658,7 +1658,7 @@ mod tests {
 
         let calls = ssh.calls();
         assert!(
-            calls[0].contains("git fetch -q origin main"),
+            calls[0].contains("git fetch -q origin \"$B\""),
             "{}",
             calls[0]
         );

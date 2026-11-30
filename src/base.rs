@@ -8,7 +8,7 @@
 use crate::config::{Config, OutputFormat};
 use crate::error::SkulkError;
 use crate::ssh::Ssh;
-use crate::util::shell_quote_path;
+use crate::util::{shell_escape, shell_quote_path};
 
 /// The remote the base is fetched from. The config has no remote setting.
 const REMOTE: &str = "origin";
@@ -49,6 +49,8 @@ pub(crate) enum WarningKind {
     UpdateFailed,
     /// Another command held the lock.
     Busy,
+    /// The base clone has no local default branch.
+    Missing,
 }
 
 impl WarningKind {
@@ -60,6 +62,7 @@ impl WarningKind {
             "checked-out" => Self::CheckedOut,
             "update-failed" => Self::UpdateFailed,
             "busy" => Self::Busy,
+            "missing" => Self::Missing,
             _ => return None,
         })
     }
@@ -126,78 +129,144 @@ pub(crate) fn sync_base(
     parse_sync_output(&output, cfg)
 }
 
-/// Build the remote script behind [`sync_base`].
+/// The remote script behind [`sync_base`], with `@NAME@` placeholders.
 ///
 /// Prints tab-separated lines: `base <sha>`, `updated <from> <to>`, and
 /// `warn <kind> <message>`. Exits non-zero only when there is no base ref at
 /// all; a failed fetch falls back to the last fetched one, never to the local
 /// branch.
 ///
-/// The fetch runs in the background under a watchdog rather than `timeout`,
-/// which macOS lacks. On timeout the watchdog kills git's transport children
-/// (`ssh`, `git-remote-https`) before git itself, so none linger. Its
-/// descriptors point at `/dev/null` so its leftover `sleep` cannot hold the
-/// connection open. A fresh stamp file in the
-/// git dir skips the fetch. `flock`, where installed, serializes the update
-/// between concurrent commands on the same base clone.
+/// - The branch is assigned once to `$B`, shell-quoted, and only ever
+///   expanded inside double quotes or passed to `printf` as an argument.
+/// - The fetch runs in the background under a watchdog rather than `timeout`,
+///   which macOS lacks. On timeout the watchdog kills git's transport children
+///   (`ssh`, `git-remote-https`) before git itself, so none linger. Its
+///   descriptors point at `/dev/null` so its leftover `sleep` cannot hold the
+///   connection open.
+/// - Every fetch attempt, failed or not, writes a stamp holding its time and
+///   any warning. A stamp younger than `@MAX_AGE@` seconds skips the fetch and
+///   repeats its warning, so a hanging origin costs one timeout, not one per
+///   command.
+/// - The update of the local branch is serialized per base clone: `flock`
+///   where installed, else a `mkdir` lock removed on exit (and treated as
+///   stale after a minute, in case its holder was killed).
+/// - The update moves the branch with `update-ref` guarded by the old sha.
+///   When the branch is checked out, `read-tree -m -u` then moves the files,
+///   and the ref is put back if that fails.
+const SYNC_SCRIPT: &str = r#"cd @BASE_PATH@ || exit 1
+gd=$(git rev-parse --git-common-dir) || exit 1
+B='@BRANCH@'
+BR="origin/$B"
+R="refs/remotes/origin/$B"
+L="refs/heads/$B"
+st="$gd/skulk-fetch-stamp"
+now=$(date +%s)
+last=$(sed -n 1p "$st" 2>/dev/null)
+case $last in ''|*[!0-9]*) last=0;; esac
+if [ $((now - last)) -ge 0 ] && [ $((now - last)) -lt @MAX_AGE@ ]; then
+  sed -n '2,$p' "$st"
+else
+  e=$(mktemp "${TMPDIR:-/tmp}/skulk-fetch.XXXXXX") || exit 1
+  GIT_TERMINAL_PROMPT=0 git fetch -q origin "$B" </dev/null >"$e" 2>&1 & p=$!
+  ( sleep @TIMEOUT@; : >"$e.timeout"; pkill -P $p; kill $p ) </dev/null >/dev/null 2>&1 & w=$!
+  if wait $p; then
+    warning=
+  elif [ -e "$e.timeout" ]; then
+    warning=$(printf 'warn\tfetch\tfetching %s timed out after @TIMEOUT@s; using the last fetched %s' "$BR" "$BR")
+  else
+    msg=$(sed -n 's/^fatal: //p' "$e" | head -n 1)
+    [ -n "$msg" ] || msg=$(tail -n 1 "$e")
+    warning=$(printf 'warn\tfetch\tfetching %s failed (%s); using the last fetched %s' "$BR" "$msg" "$BR")
+  fi
+  kill $w 2>/dev/null
+  rm -f "$e" "$e.timeout"
+  { echo "$now"; [ -z "$warning" ] || printf '%s\n' "$warning"; } >"$st.$$" && mv -f "$st.$$" "$st"
+  [ -z "$warning" ] || printf '%s\n' "$warning"
+fi
+sha=$(git rev-parse -q --verify "$R^{commit}") || {
+  printf '%s does not exist in the base clone, and fetching it did not work\n' "$BR" >&2
+  exit 1
+}
+printf 'base\t%s\n' "$sha"
+old=$(git rev-parse -q --verify "$L^{commit}") || {
+  printf 'warn\tmissing\tthe base clone has no local %s branch, so there was nothing to fast-forward\n' "$B"
+  exit 0
+}
+[ "$old" = "$sha" ] && exit 0
+busy() {
+  @ON_BUSY@
+  exit 0
+}
+lk="$gd/skulk-base.lock"
+if command -v flock >/dev/null 2>&1; then
+  exec 9>"$lk"
+  flock @FLOCK_ARGS@ 9 || busy
+else
+  ld="$lk.d"
+  n=0
+  until mkdir "$ld" 2>/dev/null; do
+    if [ -n "$(find "$ld" -prune -mmin +1 2>/dev/null)" ] && rmdir "$ld" 2>/dev/null; then
+      continue
+    fi
+    n=$((n + 1))
+    [ "$n" -gt @LOCK_WAIT@ ] && busy
+    sleep 1
+  done
+  trap 'rmdir "$ld" 2>/dev/null' EXIT
+  trap 'exit 1' HUP INT TERM
+fi
+old=$(git rev-parse -q --verify "$L^{commit}") || exit 0
+[ "$old" = "$sha" ] && exit 0
+short=$(git rev-parse --short "$old")
+left() {
+  printf 'warn\t%s\t%s; left it at %s\n' "$1" "$2" "$short"
+  exit 0
+}
+git merge-base --is-ancestor "$old" "$sha" ||
+  left diverged "local $B has commits that are not on $BR, so it was not fast-forwarded"
+if [ "$(git symbolic-ref -q HEAD)" = "$L" ]; then
+  [ -z "$(git status --porcelain --untracked-files=no)" ] ||
+    left dirty "the base clone has uncommitted changes on $B, so it was not fast-forwarded"
+  out=$(git update-ref -m "skulk: fast-forward to $BR" "$L" "$sha" "$old" 2>&1) ||
+    left update-failed "could not fast-forward $B ($(printf '%s' "$out" | tail -n 1))"
+  if ! out=$(git read-tree -m -u "$old" "$sha" 2>&1); then
+    git update-ref -m "skulk: undo fast-forward to $BR" "$L" "$old" "$sha"
+    left update-failed "could not update the base clone's files to $BR ($(printf '%s' "$out" | tail -n 1))"
+  fi
+elif git worktree list --porcelain | grep -qxF "branch $L"; then
+  left checked-out "$B is checked out in another worktree, so it was not fast-forwarded"
+else
+  out=$(git update-ref -m "skulk: fast-forward to $BR" "$L" "$sha" "$old" 2>&1) ||
+    left update-failed "could not fast-forward $B ($(printf '%s' "$out" | tail -n 1))"
+fi
+printf 'updated\t%s\t%s\n' "$old" "$sha"
+"#;
+
+/// Build the remote script behind [`sync_base`]; see [`SYNC_SCRIPT`].
 pub(crate) fn sync_base_command(cfg: &Config, mode: SyncMode) -> String {
-    let base_path = shell_quote_path(&cfg.base_path);
-    let branch = &cfg.default_branch;
-    let base = base_ref(cfg);
-    let (max_age, lock_flags) = match mode {
-        SyncMode::Command => (FETCH_MAX_AGE_SECS, "-n".to_string()),
-        SyncMode::Pull => (0, format!("-w {PULL_LOCK_WAIT_SECS}")),
+    let (max_age, flock_args, lock_wait, on_busy) = match mode {
+        SyncMode::Command => (FETCH_MAX_AGE_SECS, "-n".to_string(), 0, ":"),
+        SyncMode::Pull => (
+            0,
+            format!("-w {PULL_LOCK_WAIT_SECS}"),
+            PULL_LOCK_WAIT_SECS,
+            r#"printf 'warn\tbusy\tanother command is updating %s; left it as is\n' "$B""#,
+        ),
     };
-    let timeout = FETCH_TIMEOUT_SECS;
-    format!(
-        "cd {base_path} || exit 1; \
-         gd=$(git rev-parse --git-common-dir) || exit 1; \
-         R=refs/remotes/{REMOTE}/{branch}; L=refs/heads/{branch}; \
-         st=\"$gd/skulk-fetch-stamp\"; \
-         now=$(date +%s); last=$(cat \"$st\" 2>/dev/null); \
-         case $last in ''|*[!0-9]*) last=0;; esac; \
-         if [ $((now - last)) -ge 0 ] && [ $((now - last)) -lt {max_age} ]; then :; else \
-           e=$(mktemp \"${{TMPDIR:-/tmp}}/skulk-fetch.XXXXXX\") || exit 1; \
-           GIT_TERMINAL_PROMPT=0 git fetch -q {REMOTE} {branch} </dev/null >\"$e\" 2>&1 & p=$!; \
-           ( sleep {timeout}; : >\"$e.timeout\"; pkill -P $p; kill $p ) </dev/null >/dev/null 2>&1 & w=$!; \
-           if wait $p; then date +%s >\"$st\"; \
-           elif [ -e \"$e.timeout\" ]; then \
-             printf 'warn\\tfetch\\tfetching {base} timed out after {timeout}s; using the last fetched {base}\\n'; \
-           else \
-             msg=$(sed -n 's/^fatal: //p' \"$e\" | head -n 1); [ -n \"$msg\" ] || msg=$(tail -n 1 \"$e\"); \
-             printf 'warn\\tfetch\\tfetching {base} failed (%s); using the last fetched {base}\\n' \"$msg\"; \
-           fi; \
-           kill $w 2>/dev/null; rm -f \"$e\" \"$e.timeout\"; \
-         fi; \
-         sha=$(git rev-parse -q --verify \"$R^{{commit}}\") || \
-           {{ echo '{base} does not exist in the base clone, and fetching it did not work' >&2; exit 1; }}; \
-         printf 'base\\t%s\\n' \"$sha\"; \
-         old=$(git rev-parse -q --verify \"$L^{{commit}}\") || exit 0; \
-         [ \"$old\" = \"$sha\" ] && exit 0; \
-         if command -v flock >/dev/null 2>&1; then \
-           exec 9>\"$gd/skulk-base.lock\"; \
-           flock {lock_flags} 9 || {{ printf 'warn\\tbusy\\tanother command is updating {branch}; left it as is\\n'; exit 0; }}; \
-           old=$(git rev-parse -q --verify \"$L^{{commit}}\") || exit 0; \
-           [ \"$old\" = \"$sha\" ] && exit 0; \
-         fi; \
-         short=$(git rev-parse --short \"$old\"); \
-         if ! git merge-base --is-ancestor \"$old\" \"$sha\"; then \
-           printf 'warn\\tdiverged\\tlocal {branch} has commits that are not on {base}, so it was not fast-forwarded; left it at %s\\n' \"$short\"; exit 0; \
-         fi; \
-         if [ \"$(git symbolic-ref -q HEAD)\" = \"$L\" ]; then \
-           if [ -n \"$(git status --porcelain --untracked-files=no)\" ]; then \
-             printf 'warn\\tdirty\\tthe base clone has uncommitted changes on {branch}, so it was not fast-forwarded; left it at %s\\n' \"$short\"; exit 0; \
-           fi; \
-           out=$(git merge -q --ff-only \"$sha\" 2>&1) || \
-             {{ printf 'warn\\tupdate-failed\\tcould not fast-forward {branch} (%s); left it at %s\\n' \"$(printf '%s' \"$out\" | tail -n 1)\" \"$short\"; exit 0; }}; \
-         elif git worktree list --porcelain | grep -qx \"branch $L\"; then \
-           printf 'warn\\tchecked-out\\t{branch} is checked out in another worktree, so it was not fast-forwarded; left it at %s\\n' \"$short\"; exit 0; \
-         else \
-           out=$(git update-ref -m 'skulk: fast-forward to {base}' \"$L\" \"$sha\" \"$old\" 2>&1) || \
-             {{ printf 'warn\\tupdate-failed\\tcould not fast-forward {branch} (%s); left it at %s\\n' \"$(printf '%s' \"$out\" | tail -n 1)\" \"$short\"; exit 0; }}; \
-         fi; \
-         printf 'updated\\t%s\\t%s\\n' \"$old\" \"$sha\""
-    )
+    SYNC_SCRIPT
+        .replace("@BASE_PATH@", &shell_quote_path(&cfg.base_path))
+        .replace("@BRANCH@", &shell_escape(&cfg.default_branch))
+        .replace("@MAX_AGE@", &max_age.to_string())
+        .replace("@TIMEOUT@", &FETCH_TIMEOUT_SECS.to_string())
+        .replace("@FLOCK_ARGS@", &flock_args)
+        .replace("@LOCK_WAIT@", &lock_wait.to_string())
+        .replace("@ON_BUSY@", on_busy)
+}
+
+/// Whether `s` is a full SHA-1 or SHA-256 object name. The base sha is put
+/// into later remote commands unquoted, so nothing else may pass.
+fn is_full_sha(s: &str) -> bool {
+    matches!(s.len(), 40 | 64) && s.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
 /// Parse the output of [`sync_base_command`].
@@ -208,7 +277,7 @@ pub(crate) fn parse_sync_output(output: &str, cfg: &Config) -> Result<BaseSync, 
     for line in output.lines() {
         let mut fields = line.splitn(3, '\t');
         match (fields.next(), fields.next(), fields.next()) {
-            (Some("base"), Some(s), None) => sha = Some(s.to_string()),
+            (Some("base"), Some(s), None) if is_full_sha(s) => sha = Some(s.to_string()),
             (Some("updated"), Some(from), Some(to)) => {
                 updated = Some((from.to_string(), to.to_string()));
             }
@@ -241,7 +310,10 @@ pub(crate) fn parse_sync_output(output: &str, cfg: &Config) -> Result<BaseSync, 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::testutil::{MockSsh, assert_err, test_config};
+    use std::path::{Path, PathBuf};
+    use std::process::Command;
+
+    use crate::testutil::{MockSsh, assert_err, test_config, unique_temp_path};
 
     const SHA_A: &str = "1111111111111111111111111111111111111111";
     const SHA_B: &str = "2222222222222222222222222222222222222222";
@@ -261,16 +333,16 @@ mod tests {
 
         let cmd = sync_base_command(&cfg, SyncMode::Command);
 
-        assert!(cmd.contains("git fetch -q origin develop"), "{cmd}");
-        assert!(cmd.contains("R=refs/remotes/origin/develop"), "{cmd}");
-        assert!(cmd.contains("L=refs/heads/develop"), "{cmd}");
+        assert!(cmd.contains("B='develop'"), "{cmd}");
+        assert!(cmd.contains("git fetch -q origin \"$B\""), "{cmd}");
+        assert!(!cmd.contains('@'), "unreplaced placeholder: {cmd}");
     }
 
     #[test]
     fn sync_command_gives_up_on_the_fetch_after_fifteen_seconds() {
         let cmd = sync_base_command(&test_config(), SyncMode::Command);
 
-        assert!(cmd.contains("sleep 15;"), "{cmd}");
+        assert!(cmd.contains("( sleep 15;"), "{cmd}");
         assert!(cmd.contains("timed out after 15s"), "{cmd}");
     }
 
@@ -293,7 +365,9 @@ mod tests {
         let pull = sync_base_command(&cfg, SyncMode::Pull);
 
         assert!(command.contains("flock -n 9"), "{command}");
+        assert!(command.contains("-gt 0 ]"), "{command}");
         assert!(pull.contains("flock -w 15 9"), "{pull}");
+        assert!(pull.contains("-gt 15 ]"), "{pull}");
     }
 
     #[test]
@@ -301,9 +375,13 @@ mod tests {
         let cmd = sync_base_command(&test_config(), SyncMode::Command);
 
         assert!(cmd.contains("merge-base --is-ancestor"), "{cmd}");
-        assert!(cmd.contains("git merge -q --ff-only"), "{cmd}");
-        assert!(cmd.contains("\"$L\" \"$sha\" \"$old\""), "{cmd}");
+        assert!(
+            cmd.contains("git read-tree -m -u \"$old\" \"$sha\""),
+            "{cmd}"
+        );
+        assert_eq!(cmd.matches("\"$L\" \"$sha\" \"$old\"").count(), 2, "{cmd}");
         assert!(!cmd.contains("reset"), "{cmd}");
+        assert!(!cmd.contains("git merge "), "{cmd}");
     }
 
     #[test]
@@ -335,6 +413,13 @@ mod tests {
                 message: "fetching origin/main failed (x)".into(),
             }]
         );
+    }
+
+    #[test]
+    fn parse_rejects_a_base_that_is_not_a_full_sha() {
+        let result = parse_sync_output("base\t$(reboot)\n", &test_config());
+
+        assert_err!(result, SkulkError::SshFailed(_) => {});
     }
 
     #[test]
@@ -374,5 +459,244 @@ mod tests {
         let result = sync_base(&ssh, &test_config(), SyncMode::Command);
 
         assert_err!(result, SkulkError::SshFailed(_) => {});
+    }
+
+    /// Runs the real script with `sh` against throwaway repos: a bare
+    /// `origin` whose `branch` is one commit ahead of the base clone's local
+    /// `branch`, which the base clone has checked out.
+    struct Repos {
+        root: PathBuf,
+        cfg: Config,
+        stale: String,
+        tip: String,
+    }
+
+    impl Repos {
+        fn new(branch: &str) -> Self {
+            let root = unique_temp_path("skulk-base");
+            std::fs::create_dir_all(&root).unwrap();
+            let seed = root.join("seed");
+            let origin = root.join("origin.git");
+            let base = root.join("base");
+            git(
+                &root,
+                &["init", "-q", "--bare", "-b", branch, path(&origin)],
+            );
+            git(&root, &["init", "-q", "-b", branch, path(&seed)]);
+            git(&seed, &["commit", "-q", "--allow-empty", "-m", "one"]);
+            git(&seed, &["push", "-q", path(&origin), branch]);
+            git(&root, &["clone", "-q", path(&origin), path(&base)]);
+            git(&seed, &["commit", "-q", "--allow-empty", "-m", "two"]);
+            git(&seed, &["push", "-q", path(&origin), branch]);
+            let cfg = Config {
+                base_path: path(&base).to_string(),
+                default_branch: branch.to_string(),
+                ..test_config()
+            };
+            let stale = git(&base, &["rev-parse", "HEAD"]);
+            let tip = git(&seed, &["rev-parse", "HEAD"]);
+            Self {
+                root,
+                cfg,
+                stale,
+                tip,
+            }
+        }
+
+        fn base(&self) -> PathBuf {
+            self.root.join("base")
+        }
+
+        fn lock_dir(&self) -> PathBuf {
+            self.base().join(".git/skulk-base.lock.d")
+        }
+
+        fn local_branch(&self) -> String {
+            let local = format!("refs/heads/{}", self.cfg.default_branch);
+            git(&self.base(), &["rev-parse", &local])
+        }
+
+        /// Run the script; `without_flock` hides `flock` from it.
+        fn sync(&self, mode: SyncMode, without_flock: bool) -> BaseSync {
+            let mut sh = Command::new("/bin/sh");
+            sh.arg("-c").arg(sync_base_command(&self.cfg, mode));
+            sh.current_dir(&self.root);
+            if without_flock {
+                sh.env("PATH", self.path_without_flock());
+            }
+            let out = sh.output().unwrap();
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            assert!(
+                out.status.success(),
+                "{stdout}{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            parse_sync_output(&stdout, &self.cfg).unwrap()
+        }
+
+        /// A `PATH` holding links to the tools the script uses, minus `flock`.
+        fn path_without_flock(&self) -> PathBuf {
+            let bin = self.root.join("bin");
+            std::fs::create_dir_all(&bin).unwrap();
+            let path = std::env::var_os("PATH").unwrap_or_default();
+            for tool in [
+                "git", "date", "sed", "mktemp", "sleep", "pkill", "rm", "mv", "head", "tail",
+                "find", "mkdir", "rmdir", "grep", "cat",
+            ] {
+                if let Some(found) = std::env::split_paths(&path)
+                    .map(|dir| dir.join(tool))
+                    .find(|candidate| candidate.is_file())
+                {
+                    let _ = std::os::unix::fs::symlink(found, bin.join(tool));
+                }
+            }
+            bin
+        }
+    }
+
+    impl Drop for Repos {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.root);
+        }
+    }
+
+    fn path(p: &Path) -> &str {
+        p.to_str().unwrap()
+    }
+
+    fn git(dir: &Path, args: &[&str]) -> String {
+        let out = Command::new("git")
+            .args([
+                "-c",
+                "user.name=skulk-test",
+                "-c",
+                "user.email=t@example.com",
+            ])
+            .args(args)
+            .current_dir(dir)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    }
+
+    #[test]
+    fn script_handles_a_branch_name_full_of_shell_metacharacters() {
+        let repos = Repos::new("a;b'c%sd$(touch${IFS}PWNED)\"q`x`");
+
+        let sync = repos.sync(SyncMode::Command, false);
+
+        assert_eq!(sync.sha, repos.tip);
+        assert_eq!(sync.updated, Some((repos.stale.clone(), repos.tip.clone())));
+        assert_eq!(sync.warnings, vec![]);
+        assert_eq!(repos.local_branch(), repos.tip);
+        assert!(!repos.root.join("PWNED").exists());
+        assert!(!repos.base().join("PWNED").exists());
+    }
+
+    #[test]
+    fn script_quotes_the_branch_in_its_warnings() {
+        let repos = Repos::new("x%sy'z");
+        git(
+            &repos.base(),
+            &["commit", "-q", "--allow-empty", "-m", "local"],
+        );
+
+        let sync = repos.sync(SyncMode::Command, false);
+
+        assert_eq!(sync.warnings.len(), 1, "{:?}", sync.warnings);
+        assert_eq!(sync.warnings[0].kind, WarningKind::Diverged);
+        assert!(
+            sync.warnings[0]
+                .message
+                .starts_with("local x%sy'z has commits that are not on origin/x%sy'z"),
+            "{}",
+            sync.warnings[0].message
+        );
+    }
+
+    #[test]
+    fn script_falls_back_to_a_mkdir_lock_without_flock() {
+        let repos = Repos::new("main");
+
+        let sync = repos.sync(SyncMode::Command, true);
+
+        assert_eq!(sync.updated, Some((repos.stale.clone(), repos.tip.clone())));
+        assert_eq!(repos.local_branch(), repos.tip);
+        assert!(!repos.lock_dir().exists(), "lock released on exit");
+    }
+
+    #[test]
+    fn script_skips_the_update_while_the_mkdir_lock_is_held() {
+        let repos = Repos::new("main");
+        std::fs::create_dir(repos.lock_dir()).unwrap();
+
+        let sync = repos.sync(SyncMode::Command, true);
+
+        assert_eq!(sync.sha, repos.tip, "the base is still usable");
+        assert_eq!(sync.updated, None);
+        assert_eq!(sync.warnings, vec![]);
+        assert_eq!(repos.local_branch(), repos.stale);
+        assert!(
+            repos.lock_dir().exists(),
+            "someone else's lock is left alone"
+        );
+    }
+
+    #[test]
+    fn script_breaks_a_mkdir_lock_left_by_a_killed_command() {
+        let repos = Repos::new("main");
+        std::fs::create_dir(repos.lock_dir()).unwrap();
+        let touched = Command::new("touch")
+            .args(["-t", "202001010000", path(&repos.lock_dir())])
+            .status()
+            .unwrap();
+        assert!(touched.success());
+
+        let sync = repos.sync(SyncMode::Command, true);
+
+        assert_eq!(repos.local_branch(), repos.tip);
+        assert!(sync.updated.is_some());
+    }
+
+    #[test]
+    fn script_reuses_a_failed_fetch_and_its_warning_for_thirty_seconds() {
+        let repos = Repos::new("main");
+        let origin = repos.root.join("origin.git");
+        let moved = repos.root.join("origin.gone");
+        std::fs::rename(&origin, &moved).unwrap();
+        let first = repos.sync(SyncMode::Command, false);
+        std::fs::rename(&moved, &origin).unwrap();
+
+        let second = repos.sync(SyncMode::Command, false);
+
+        assert_eq!(first.warnings.len(), 1, "{:?}", first.warnings);
+        assert_eq!(first.warnings[0].kind, WarningKind::Fetch);
+        assert_eq!(second.warnings, first.warnings, "warning repeated");
+        assert_ne!(second.sha, repos.tip, "no new fetch within the window");
+        let pull = repos.sync(SyncMode::Pull, false);
+        assert_eq!(pull.sha, repos.tip, "pull always fetches");
+    }
+
+    #[test]
+    fn script_says_so_when_there_is_no_local_branch() {
+        let repos = Repos::new("main");
+        git(&repos.base(), &["checkout", "-q", "--detach"]);
+        git(&repos.base(), &["branch", "-q", "-D", "main"]);
+
+        let sync = repos.sync(SyncMode::Command, false);
+
+        assert_eq!(sync.sha, repos.tip);
+        assert_eq!(sync.warnings.len(), 1, "{:?}", sync.warnings);
+        assert_eq!(sync.warnings[0].kind, WarningKind::Missing);
+        assert!(
+            sync.warnings[0].message.contains("no local main branch"),
+            "{}",
+            sync.warnings[0].message
+        );
     }
 }

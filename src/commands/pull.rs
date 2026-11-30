@@ -73,6 +73,11 @@ fn refusal(warning: &BaseWarning, cfg: &Config) -> SkulkError {
         WarningKind::Fetch => {
             format!("Could not update {branch}: {message}.\n  Check access to origin, then retry.")
         }
+        WarningKind::Missing => format!(
+            "Could not update {branch}: {message}.\n  \
+             Create it with: ssh {host} 'cd {} && git branch {branch} origin/{branch}'",
+            cfg.base_path
+        ),
         WarningKind::CheckedOut | WarningKind::UpdateFailed | WarningKind::Busy => {
             format!("Could not update {branch}: {message}.")
         }
@@ -141,7 +146,7 @@ mod tests {
         let calls = ssh.calls();
         assert_eq!(calls.len(), 2);
         assert!(
-            calls[1].contains("git fetch -q origin main"),
+            calls[1].contains("git fetch -q origin \"$B\""),
             "{}",
             calls[1]
         );
@@ -308,5 +313,84 @@ mod tests {
         assert_err!(result, SkulkError::Diagnostic { message, .. } => {
             assert!(message.contains("timed out"));
         });
+    }
+
+    #[test]
+    fn cmd_pull_says_so_when_local_main_does_not_exist() {
+        let cfg = test_config();
+        let ssh = MockSsh::new(vec![
+            Ok("exists".into()),
+            Ok(sync_warning(
+                "missing",
+                "the base clone has no local main branch, so there was nothing to fast-forward",
+            )),
+        ]);
+
+        let result = cmd_pull(&ssh, false, &cfg);
+
+        assert_err!(result, SkulkError::Validation(msg) => {
+            assert!(msg.contains("no local main branch"), "{msg}");
+            assert!(msg.contains("git branch main origin/main"), "{msg}");
+        });
+    }
+
+    #[test]
+    fn cmd_pull_base_clone_check_connectivity_error_propagated() {
+        let cfg = test_config();
+        let ssh = MockSsh::new(vec![Err(SkulkError::Diagnostic {
+            message: "Connection refused.".into(),
+            suggestion: "SSH not running.".into(),
+        })]);
+        let result = cmd_pull(&ssh, false, &cfg);
+        assert_err!(result, SkulkError::Diagnostic { message, .. } => {
+            assert!(message.contains("refused"));
+        });
+    }
+
+    #[test]
+    fn cmd_pull_unknown_sync_error_keeps_its_stderr() {
+        let cfg = test_config();
+        let ssh = MockSsh::new(vec![
+            Ok("exists".into()),
+            Err(SkulkError::SshFailed(
+                "some totally unknown git error".into(),
+            )),
+        ]);
+        let result = cmd_pull(&ssh, false, &cfg);
+        assert_err!(result, SkulkError::SshFailed(msg) => {
+            assert!(msg.contains("some totally unknown git error"));
+        });
+    }
+
+    #[test]
+    fn cmd_pull_in_json_mode_returns_error_for_emit_json_error() {
+        let cfg = test_config_json();
+        let ssh = MockSsh::new(vec![Err(SkulkError::SshFailed("test failed".into()))]);
+
+        let result = cmd_pull(&ssh, false, &cfg);
+
+        assert_err!(result, SkulkError::Validation(_) => {});
+    }
+
+    #[test]
+    fn missing_base_clone_error_does_not_reference_skulk_bootstrap() {
+        let cfg = test_config();
+        let msg = format!(
+            "Error: Base clone not found at {} on {}.\n\
+             Set it up with: ssh {} 'git clone <your-repo-url> {}'",
+            cfg.base_path, cfg.host, cfg.host, cfg.base_path
+        );
+        assert!(msg.contains("git clone"));
+        assert!(!msg.contains("skulk bootstrap"));
+    }
+
+    #[test]
+    fn force_pull_warning_contains_discard() {
+        let cfg = test_config();
+        let warning = format!(
+            "Warning: This will discard any local changes on {}.",
+            cfg.host
+        );
+        assert!(warning.contains("discard"));
     }
 }

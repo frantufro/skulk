@@ -522,18 +522,22 @@ and the prompt text is still in its input box. To recover:
 ### The base branch
 
 `new`, `replay`, `diff`, `git-log` and `ship` first run `git fetch origin
-<default_branch>` in the base clone, then use `origin/<default_branch>` as the
-base: new agents branch from it, and diffs and logs compare against it. A fetch
-from the last 30 seconds is reused, so `diff --stat` then `diff` fetches once.
-If the fetch fails or takes more than 15 seconds, the command carries on with
-the last fetched `origin/<default_branch>` and adds a warning. It never falls
-back to the local branch.
+<default_branch>` in the base clone, then use the commit
+`origin/<default_branch>` points at as the base: new agents branch from it,
+and diffs and logs compare against it. If the fetch fails or takes more than
+15 seconds, the command carries on with the last fetched
+`origin/<default_branch>` and adds a warning. It never falls back to the local
+branch. Any fetch attempt from the last 30 seconds, failed or not, is reused
+along with its warning, so `diff --stat` then `diff` fetches once, and an
+unreachable origin costs one timeout rather than one per command.
 
 While at it, they fast-forward the base clone's local `<default_branch>` when
 it is behind. They leave it alone, with a warning, when it has commits of its
-own, has uncommitted changes while checked out, or is checked out in another
-worktree; another command already updating it is skipped silently. `skulk
-pull` does the same, but always fetches and fails instead of warning.
+own, has uncommitted changes while checked out, is checked out in another
+worktree, or does not exist. Updates are serialized per base clone with
+`flock`, or a lock directory where `flock` is missing (macOS); while another
+command holds the lock, the update is skipped silently. `skulk pull` does the
+same, but always fetches, waits for the lock, and fails instead of warning.
 
 The base fields in JSON results are `base` (the ref used, e.g.
 `"origin/main"`), `base_sha` (the commit it pointed at), and `base_updated`
