@@ -1,6 +1,7 @@
 use crate::agent::Agent;
 use crate::agent_ref::AgentRef;
-use crate::commands::interact::push_command;
+use crate::base::{self, BaseSync, SyncMode};
+use crate::commands::interact::{push_command, with_base_fields};
 use crate::config::{Config, OutputFormat};
 use crate::display::emit_json;
 use crate::error::SkulkError;
@@ -81,6 +82,7 @@ pub(crate) const DESCRIPTION_PROMPT: &str = "Read the git diff on stdin and writ
 pub(crate) fn ship_command(name: &str, cfg: &Config) -> String {
     let base_path = &cfg.base_path;
     let default_branch = &cfg.default_branch;
+    let base = base::base_ref(cfg);
     let branch = AgentRef::new(name, cfg).branch_name();
     let prompt = DESCRIPTION_PROMPT;
     format!(
@@ -88,7 +90,7 @@ pub(crate) fn ship_command(name: &str, cfg: &Config) -> String {
          PATH=\"$HOME/.local/bin:$PATH\"; \
          cd {base_path}; \
          T=$(mktemp -d); trap 'rm -rf \"$T\"' EXIT; \
-         git diff {default_branch}...{branch} | claude -p '{prompt}' > \"$T/desc\"; \
+         git diff {base}...{branch} | claude -p '{prompt}' > \"$T/desc\"; \
          head -n 1 \"$T/desc\" > \"$T/title\"; \
          tail -n +3 \"$T/desc\" > \"$T/body\"; \
          [ -s \"$T/title\" ] || {{ echo 'claude returned no title' >&2; exit 1; }}; \
@@ -131,20 +133,26 @@ pub(crate) fn format_post_push_pr_failure(
 ///
 /// `name` is the short agent name (no prefix); `pr_url` is whatever `gh pr
 /// create` printed to stdout — an empty string when the URL was unavailable.
-pub(crate) fn json_ship_result(name: &str, pr_url: &str) -> serde_json::Value {
-    serde_json::json!({
-        "ok": true,
-        "agent": name,
-        "pr_url": pr_url,
-    })
+/// `sync` says which base the description's diff was taken against.
+pub(crate) fn json_ship_result(name: &str, pr_url: &str, sync: &BaseSync) -> serde_json::Value {
+    with_base_fields(
+        serde_json::json!({
+            "ok": true,
+            "agent": name,
+            "pr_url": pr_url,
+        }),
+        sync,
+    )
 }
 
 /// Push an agent's branch and open a PR with a Claude-authored description.
 ///
-/// Three SSH round-trips, in order:
+/// Four SSH round-trips, in order:
 ///   1. Verify `gh` and `claude` are installed on the remote.
-///   2. Push the branch with upstream tracking (reusing `push_command`).
-///   3. Generate the description via `claude -p` and open the PR via `gh pr create`.
+///   2. Fetch `origin/<default_branch>`, the base the description's diff is
+///      taken against (see [`base::sync_base`]).
+///   3. Push the branch with upstream tracking (reusing `push_command`).
+///   4. Generate the description via `claude -p` and open the PR via `gh pr create`.
 ///
 /// In `Human` mode the PR URL printed by `gh pr create` is forwarded to stdout
 /// on success. In `Json` mode a machine-readable object is emitted instead.
@@ -163,6 +171,9 @@ pub(crate) fn cmd_ship(ssh: &impl Ssh, name: &str, cfg: &Config) -> Result<(), S
         return Err(missing_tools_diagnostic(&missing, host));
     }
 
+    let sync = base::sync_base(ssh, cfg, SyncMode::Command)?;
+    sync.print_warnings(cfg);
+
     ssh.run(&push_command(name, cfg))
         .map_err(|e| agent.classify(e))?;
 
@@ -174,7 +185,7 @@ pub(crate) fn cmd_ship(ssh: &impl Ssh, name: &str, cfg: &Config) -> Result<(), S
     match cfg.output_format {
         OutputFormat::Json => {
             let pr_url = output.trim();
-            emit_json(&json_ship_result(name, pr_url))?;
+            emit_json(&json_ship_result(name, pr_url, &sync))?;
         }
         OutputFormat::Human => {
             if !output.is_empty() {
@@ -189,7 +200,9 @@ pub(crate) fn cmd_ship(ssh: &impl Ssh, name: &str, cfg: &Config) -> Result<(), S
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::testutil::{MockSsh, assert_err, ssh_ok, test_config};
+    use crate::testutil::{
+        MOCK_BASE_SHA, MockSsh, assert_err, mock_base, mock_base_sync, ssh_ok, test_config,
+    };
 
     // ── precheck_command ──────────────────────────────────────────────────
 
@@ -307,7 +320,7 @@ mod tests {
     fn ship_command_uses_session_prefix_and_default_branch() {
         let cfg = test_config();
         let cmd = ship_command("feat", &cfg);
-        assert!(cmd.contains("main...skulk-feat"));
+        assert!(cmd.contains("origin/main...skulk-feat"), "{cmd}");
         assert!(cmd.contains("--base main"));
         assert!(cmd.contains("--head skulk-feat"));
     }
@@ -317,15 +330,15 @@ mod tests {
         let mut cfg = test_config();
         cfg.default_branch = "develop".into();
         let cmd = ship_command("feat", &cfg);
-        assert!(cmd.contains("develop...skulk-feat"));
-        assert!(cmd.contains("--base develop"));
+        assert!(cmd.contains("origin/develop...skulk-feat"), "{cmd}");
+        assert!(cmd.contains("--base develop "), "{cmd}");
     }
 
     #[test]
     fn ship_command_pipes_diff_to_claude() {
         let cfg = test_config();
         let cmd = ship_command("feat", &cfg);
-        assert!(cmd.contains("git diff main...skulk-feat | claude -p"));
+        assert!(cmd.contains("git diff origin/main...skulk-feat | claude -p"));
     }
 
     #[test]
@@ -404,20 +417,36 @@ mod tests {
     // ── cmd_ship ──────────────────────────────────────────────────────────
 
     #[test]
-    fn cmd_ship_runs_precheck_push_then_ship_in_order() {
+    fn cmd_ship_runs_precheck_fetch_push_then_ship_in_order() {
         let cfg = test_config();
         let ssh = MockSsh::new(vec![
             Ok(String::new()),                           // precheck: no missing tools
+            mock_base_sync(),                            // fetch origin/main
             ssh_ok(),                                    // push
             Ok("https://github.com/x/y/pull/42".into()), // gh pr create
         ]);
         let result = cmd_ship(&ssh, "feat", &cfg);
         assert!(result.is_ok(), "expected Ok, got {result:?}");
         let calls = ssh.calls();
-        assert_eq!(calls.len(), 3);
+        assert_eq!(calls.len(), 4);
         assert!(calls[0].contains("command -v gh"));
-        assert!(calls[1].contains("git push -u origin skulk-feat"));
-        assert!(calls[2].contains("gh pr create"));
+        assert!(calls[1].contains("git fetch -q origin main"));
+        assert!(calls[2].contains("git push -u origin skulk-feat"));
+        assert!(calls[3].contains("gh pr create"));
+    }
+
+    #[test]
+    fn cmd_ship_does_not_push_when_the_base_ref_is_missing() {
+        let cfg = test_config();
+        let ssh = MockSsh::new(vec![
+            Ok(String::new()),
+            Err(SkulkError::SshFailed("origin/main does not exist".into())),
+        ]);
+
+        let result = cmd_ship(&ssh, "feat", &cfg);
+
+        assert!(result.is_err());
+        assert_eq!(ssh.calls().len(), 2, "no push after a failed fetch");
     }
 
     #[test]
@@ -488,6 +517,7 @@ mod tests {
         let cfg = test_config();
         let ssh = MockSsh::new(vec![
             Ok(String::new()), // precheck OK (no missing tools)
+            mock_base_sync(),  // fetch origin/main
             Err(SkulkError::SshFailed(
                 "error: src refspec skulk-nope does not match any".into(),
             )),
@@ -506,6 +536,7 @@ mod tests {
         let cfg = test_config();
         let ssh = MockSsh::new(vec![
             Ok(String::new()), // precheck OK
+            mock_base_sync(),  // fetch origin/main
             ssh_ok(),          // push OK
             Err(SkulkError::SshFailed(
                 "a pull request for branch \"skulk-feat\" already exists".into(),
@@ -540,15 +571,16 @@ mod tests {
         // destructive and the user may want the pushed branch regardless.
         let cfg = test_config();
         let ssh = MockSsh::new(vec![
-            ssh_ok(), // precheck
-            ssh_ok(), // push
+            ssh_ok(),         // precheck
+            mock_base_sync(), // fetch origin/main
+            ssh_ok(),         // push
             Err(SkulkError::SshFailed("gh pr create failed".into())),
         ]);
         let _ = cmd_ship(&ssh, "feat", &cfg);
         let calls = ssh.calls();
         assert_eq!(
             calls.len(),
-            3,
+            4,
             "must not run any cleanup (e.g. push --delete) after PR failure: {calls:?}"
         );
         assert!(
@@ -603,7 +635,12 @@ mod tests {
     #[test]
     fn cmd_ship_succeeds_with_empty_gh_output() {
         let cfg = test_config();
-        let ssh = MockSsh::new(vec![Ok(String::new()), ssh_ok(), ssh_ok()]);
+        let ssh = MockSsh::new(vec![
+            Ok(String::new()),
+            mock_base_sync(),
+            ssh_ok(),
+            ssh_ok(),
+        ]);
         assert!(cmd_ship(&ssh, "feat", &cfg).is_ok());
     }
 
@@ -611,8 +648,15 @@ mod tests {
 
     #[test]
     fn ship_json_result_includes_ok_and_pr_url() {
-        let val = json_ship_result("feat", "https://github.com/owner/repo/pull/123");
+        let val = json_ship_result(
+            "feat",
+            "https://github.com/owner/repo/pull/123",
+            &mock_base(),
+        );
         assert_eq!(val["ok"], true);
+        assert_eq!(val["base"], "origin/main");
+        assert_eq!(val["base_sha"], MOCK_BASE_SHA);
+        assert_eq!(val["warnings"], serde_json::json!([]));
         assert_eq!(val["pr_url"], "https://github.com/owner/repo/pull/123");
         assert_eq!(val["agent"], "feat");
     }
@@ -626,6 +670,7 @@ mod tests {
         let cfg = test_config();
         let ssh = MockSsh::new(vec![
             Ok(String::new()),                           // precheck
+            mock_base_sync(),                            // fetch origin/main
             ssh_ok(),                                    // push
             Ok("https://github.com/x/y/pull/99".into()), // gh pr create
         ]);
