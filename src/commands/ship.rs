@@ -78,11 +78,11 @@ pub(crate) const DESCRIPTION_PROMPT: &str = "Read the git diff on stdin and writ
 /// `set -o pipefail` ensures a `git diff` failure (e.g. unknown revision) is
 /// surfaced rather than masked by `claude -p` exiting 0 on empty stdin.
 /// `set -e` aborts immediately on any failed step. Both require bash, zsh,
-/// ksh, or POSIX-2024 dash -- universal on developer servers.
-pub(crate) fn ship_command(name: &str, cfg: &Config) -> String {
+/// ksh, or POSIX-2024 dash -- universal on developer servers. `base` is the
+/// fetched `origin/<default_branch>` sha from [`base::sync_base`].
+pub(crate) fn ship_command(name: &str, base: &str, cfg: &Config) -> String {
     let base_path = &cfg.base_path;
     let default_branch = &cfg.default_branch;
-    let base = base::base_ref(cfg);
     let branch = AgentRef::new(name, cfg).branch_name();
     let prompt = DESCRIPTION_PROMPT;
     format!(
@@ -177,7 +177,7 @@ pub(crate) fn cmd_ship(ssh: &impl Ssh, name: &str, cfg: &Config) -> Result<(), S
     ssh.run(&push_command(name, cfg))
         .map_err(|e| agent.classify(e))?;
 
-    let output = ssh.run(&ship_command(name, cfg)).map_err(|e| {
+    let output = ssh.run(&ship_command(name, &sync.sha, cfg)).map_err(|e| {
         let classified = agent.classify(e);
         format_post_push_pr_failure(&branch, name, &classified)
     })?;
@@ -280,7 +280,7 @@ mod tests {
     #[test]
     fn ship_command_runs_in_base_path() {
         let cfg = test_config();
-        let cmd = ship_command("feat", &cfg);
+        let cmd = ship_command("feat", "abc1234", &cfg);
         assert!(cmd.contains(&format!("cd {}", cfg.base_path)));
     }
 
@@ -290,7 +290,7 @@ mod tests {
         // without it, `claude` installed at ~/.local/bin is not found over
         // non-login SSH even though precheck reported it present.
         let cfg = test_config();
-        let cmd = ship_command("feat", &cfg);
+        let cmd = ship_command("feat", "abc1234", &cfg);
         assert!(
             cmd.contains("PATH=\"$HOME/.local/bin:$PATH\""),
             "ship_command must prepend ~/.local/bin to PATH: {cmd}"
@@ -302,7 +302,7 @@ mod tests {
         // Without pipefail, a failing `git diff` is masked by claude exiting 0
         // on empty stdin, producing a hallucinated PR description.
         let cfg = test_config();
-        let cmd = ship_command("feat", &cfg);
+        let cmd = ship_command("feat", "abc1234", &cfg);
         assert!(
             cmd.contains("set -o pipefail"),
             "ship_command must set pipefail: {cmd}"
@@ -312,15 +312,15 @@ mod tests {
     #[test]
     fn ship_command_uses_set_e_for_fail_fast() {
         let cfg = test_config();
-        let cmd = ship_command("feat", &cfg);
+        let cmd = ship_command("feat", "abc1234", &cfg);
         assert!(cmd.contains("set -e"), "ship_command must set -e: {cmd}");
     }
 
     #[test]
     fn ship_command_uses_session_prefix_and_default_branch() {
         let cfg = test_config();
-        let cmd = ship_command("feat", &cfg);
-        assert!(cmd.contains("origin/main...skulk-feat"), "{cmd}");
+        let cmd = ship_command("feat", "abc1234", &cfg);
+        assert!(cmd.contains("abc1234...skulk-feat"), "{cmd}");
         assert!(cmd.contains("--base main"));
         assert!(cmd.contains("--head skulk-feat"));
     }
@@ -329,22 +329,22 @@ mod tests {
     fn ship_command_uses_configured_default_branch() {
         let mut cfg = test_config();
         cfg.default_branch = "develop".into();
-        let cmd = ship_command("feat", &cfg);
-        assert!(cmd.contains("origin/develop...skulk-feat"), "{cmd}");
+        let cmd = ship_command("feat", "abc1234", &cfg);
+        assert!(cmd.contains("abc1234...skulk-feat"), "{cmd}");
         assert!(cmd.contains("--base develop "), "{cmd}");
     }
 
     #[test]
     fn ship_command_pipes_diff_to_claude() {
         let cfg = test_config();
-        let cmd = ship_command("feat", &cfg);
-        assert!(cmd.contains("git diff origin/main...skulk-feat | claude -p"));
+        let cmd = ship_command("feat", "abc1234", &cfg);
+        assert!(cmd.contains("git diff abc1234...skulk-feat | claude -p"));
     }
 
     #[test]
     fn ship_command_invokes_gh_pr_create_with_title_and_body_file() {
         let cfg = test_config();
-        let cmd = ship_command("feat", &cfg);
+        let cmd = ship_command("feat", "abc1234", &cfg);
         assert!(cmd.contains("gh pr create"));
         assert!(cmd.contains("--title"));
         assert!(cmd.contains("--body-file"));
@@ -355,7 +355,7 @@ mod tests {
         // EXIT trap fires on success, failure, and `set -e` aborts -- so
         // cleanup always runs without needing to capture exit codes manually.
         let cfg = test_config();
-        let cmd = ship_command("feat", &cfg);
+        let cmd = ship_command("feat", "abc1234", &cfg);
         assert!(
             cmd.contains("trap 'rm -rf \"$T\"' EXIT"),
             "ship_command must register an EXIT trap to clean up: {cmd}"
@@ -368,7 +368,7 @@ mod tests {
         // response, empty file, etc.) that would otherwise produce a PR with
         // an empty title.
         let cfg = test_config();
-        let cmd = ship_command("feat", &cfg);
+        let cmd = ship_command("feat", "abc1234", &cfg);
         assert!(
             cmd.contains("[ -s \"$T/title\" ]"),
             "ship_command must validate title file is non-empty: {cmd}"
@@ -378,7 +378,7 @@ mod tests {
     #[test]
     fn ship_command_aborts_on_empty_body() {
         let cfg = test_config();
-        let cmd = ship_command("feat", &cfg);
+        let cmd = ship_command("feat", "abc1234", &cfg);
         assert!(
             cmd.contains("[ -s \"$T/body\" ]"),
             "ship_command must validate body file is non-empty: {cmd}"
@@ -390,7 +390,7 @@ mod tests {
         // Claude sometimes wraps output in ```markdown fences despite the
         // prompt's instructions; a fenced title would land verbatim in the PR.
         let cfg = test_config();
-        let cmd = ship_command("feat", &cfg);
+        let cmd = ship_command("feat", "abc1234", &cfg);
         assert!(
             cmd.contains("'```'"),
             "ship_command must reject titles starting with code fences: {cmd}"
@@ -433,6 +433,7 @@ mod tests {
         assert!(calls[1].contains("git fetch -q origin \"$B\""));
         assert!(calls[2].contains("git push -u origin skulk-feat"));
         assert!(calls[3].contains("gh pr create"));
+        assert!(calls[3].contains(&format!("git diff {MOCK_BASE_SHA}...skulk-feat")));
     }
 
     #[test]

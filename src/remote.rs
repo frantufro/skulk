@@ -162,8 +162,14 @@ pub(crate) struct SessionStartFailure {
 
 /// Create a git worktree on a fresh branch off the default branch and install
 /// the harness hooks.
-pub(crate) fn create_worktree(ssh: &impl Ssh, name: &str, cfg: &Config) -> Result<(), SkulkError> {
-    ssh.run(&create_worktree_command(name, cfg)).map(|_| ())
+pub(crate) fn create_worktree(
+    ssh: &impl Ssh,
+    name: &str,
+    start: &str,
+    cfg: &Config,
+) -> Result<(), SkulkError> {
+    ssh.run(&create_worktree_command(name, start, cfg))
+        .map(|_| ())
 }
 
 /// Create a git worktree on the agent's existing branch and install the
@@ -483,15 +489,14 @@ fn opencode_plugin_source(session_name: &str) -> String {
 ///
 /// For any other harness no hook is installed; `skulk wait` will treat the
 /// missing marker file as idle and return immediately.
-fn create_worktree_command(name: &str, cfg: &Config) -> String {
+fn create_worktree_command(name: &str, start: &str, cfg: &Config) -> String {
     let base_path = &cfg.base_path;
     let worktree_base = &cfg.worktree_base;
-    let start = crate::base::base_ref(cfg);
     let agent = AgentRef::new(name, cfg);
     let worktree = agent.worktree_path(cfg);
     let branch = agent.branch_name();
-    // `-b {branch}` creates a fresh branch off `origin/<default_branch>` for a
-    // brand-new agent. `--no-track` keeps the agent's branch from tracking it:
+    // `-b {branch}` creates a fresh branch at `start`, the fetched
+    // `origin/<default_branch>` sha, for a brand-new agent. `--no-track` keeps the agent's branch from tracking it:
     // its upstream is set to its own remote branch when it is pushed.
     let base = format!(
         "mkdir -p {worktree_base} && cd {base_path} && \
@@ -732,23 +737,13 @@ mod tests {
     #[test]
     fn create_worktree_command_generates_correct_shell() {
         let cfg = test_config();
-        let cmd = create_worktree_command("my-task", &cfg);
+        let cmd = create_worktree_command("my-task", "abc1234", &cfg);
         assert!(cmd.contains("mkdir -p ~/test-project-worktrees"));
         assert!(cmd.contains("git worktree add --no-track -b skulk-my-task"));
         assert!(
-            cmd.contains("~/test-project-worktrees/skulk-my-task origin/main"),
+            cmd.contains("~/test-project-worktrees/skulk-my-task abc1234"),
             "{cmd}"
         );
-    }
-
-    #[test]
-    fn create_worktree_command_branches_from_origin_default_branch() {
-        let mut cfg = test_config();
-        cfg.default_branch = "develop".into();
-
-        let cmd = create_worktree_command("my-task", &cfg);
-
-        assert!(cmd.contains("skulk-my-task origin/develop"), "{cmd}");
     }
 
     #[test]
@@ -786,7 +781,7 @@ mod tests {
     #[test]
     fn create_worktree_command_installs_hooks_settings_file() {
         let cfg = test_config();
-        let cmd = create_worktree_command("my-task", &cfg);
+        let cmd = create_worktree_command("my-task", "abc1234", &cfg);
         assert!(
             cmd.contains("~/test-project-worktrees/skulk-my-task/.claude"),
             "expected .claude directory creation: {cmd}"
@@ -801,7 +796,7 @@ mod tests {
     fn create_worktree_command_writes_opencode_plugin_for_opencode_harness() {
         let mut cfg = test_config();
         cfg.harness = "opencode".into();
-        let cmd = create_worktree_command("my-task", &cfg);
+        let cmd = create_worktree_command("my-task", "abc1234", &cfg);
         assert!(
             cmd.contains("~/test-project-worktrees/skulk-my-task/.opencode/plugins"),
             "expected .opencode/plugins directory creation: {cmd}"
@@ -821,7 +816,7 @@ mod tests {
         let mut cfg = test_config();
         cfg.harness = "opencode".into();
         cfg.auto_approve_permissions = true;
-        let cmd = create_worktree_command("my-task", &cfg);
+        let cmd = create_worktree_command("my-task", "abc1234", &cfg);
         assert!(
             cmd.contains("~/test-project-worktrees/skulk-my-task/opencode.json"),
             "expected opencode.json write at worktree root: {cmd}"
@@ -839,7 +834,7 @@ mod tests {
         let mut cfg = test_config();
         cfg.harness = "opencode".into();
         cfg.auto_approve_permissions = true;
-        let cmd = create_worktree_command("my-task", &cfg);
+        let cmd = create_worktree_command("my-task", "abc1234", &cfg);
         assert!(
             cmd.contains("[ -e ~/test-project-worktrees/skulk-my-task/opencode.json ] ||"),
             "expected guard against overwriting an existing opencode.json: {cmd}"
@@ -851,7 +846,7 @@ mod tests {
         let mut cfg = test_config();
         cfg.harness = "opencode".into();
         // auto_approve_permissions defaults to false
-        let cmd = create_worktree_command("my-task", &cfg);
+        let cmd = create_worktree_command("my-task", "abc1234", &cfg);
         assert!(
             !cmd.contains("opencode.json"),
             "opencode.json must not appear when auto_approve_permissions=false: {cmd}"
@@ -865,7 +860,7 @@ mod tests {
     #[test]
     fn create_worktree_command_skips_opencode_json_for_claude_harness() {
         let cfg = test_config();
-        let cmd = create_worktree_command("my-task", &cfg);
+        let cmd = create_worktree_command("my-task", "abc1234", &cfg);
         assert!(
             !cmd.contains("opencode.json"),
             "opencode.json must not appear for claude harness: {cmd}"
@@ -878,7 +873,7 @@ mod tests {
         // treat the absent marker as idle.
         let mut cfg = test_config();
         cfg.harness = "custom-harness".into();
-        let cmd = create_worktree_command("my-task", &cfg);
+        let cmd = create_worktree_command("my-task", "abc1234", &cfg);
         assert!(cmd.contains("git worktree add"));
         assert!(
             !cmd.contains(".claude") && !cmd.contains(".opencode"),

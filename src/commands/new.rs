@@ -179,7 +179,7 @@ pub(crate) fn create_agent_with_prompt(
     for message in base.warning_messages() {
         warn(cfg, &mut warnings, message.to_string());
     }
-    remote::create_worktree(ssh, name, cfg)?;
+    remote::create_worktree(ssh, name, &base.sha, cfg)?;
 
     // Step 4: Upload local .env to worktree if present.
     // Non-fatal: if the copy fails, init.sh still runs but without the sourced vars.

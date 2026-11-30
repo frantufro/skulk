@@ -73,10 +73,10 @@ pub(crate) fn disconnect_command(name: &str, cfg: &Config) -> String {
     format!("tmux detach-client -s {}", agent.session_name())
 }
 
-/// Build the SSH command to diff an agent's branch against `origin/<default_branch>`.
-pub(crate) fn diff_command(name: &str, format: DiffFormat, cfg: &Config) -> String {
+/// Build the SSH command to diff an agent's branch against `base`, the
+/// `origin/<default_branch>` sha from [`base::sync_base`].
+pub(crate) fn diff_command(name: &str, format: DiffFormat, base: &str, cfg: &Config) -> String {
     let base_path = &cfg.base_path;
-    let base = base::base_ref(cfg);
     let agent = AgentRef::new(name, cfg);
     let extra = match format {
         DiffFormat::Default => "",
@@ -99,10 +99,10 @@ pub(crate) fn push_command(name: &str, cfg: &Config) -> String {
     )
 }
 
-/// Build the SSH command to show `git log` of an agent's branch against `origin/<default_branch>`.
-pub(crate) fn git_log_command(name: &str, cfg: &Config) -> String {
+/// Build the SSH command to show `git log` of an agent's branch against
+/// `base`, the `origin/<default_branch>` sha from [`base::sync_base`].
+pub(crate) fn git_log_command(name: &str, base: &str, cfg: &Config) -> String {
     let base_path = &cfg.base_path;
-    let base = base::base_ref(cfg);
     let agent = AgentRef::new(name, cfg);
     format!(
         "cd {base_path} && git log {base}..{} --oneline",
@@ -119,13 +119,9 @@ const GIT_LOG_FIELDS: usize = 6;
 /// Build the SSH command for `git-log --json`: one NUL-terminated record per
 /// commit, fields split by the unit separator. The subject comes last so that
 /// [`json_git_log_result`] can keep it whole even if it contains the separator.
-pub(crate) fn git_log_json_command(name: &str, limit: u32, cfg: &Config) -> String {
+pub(crate) fn git_log_json_command(name: &str, base: &str, limit: u32, cfg: &Config) -> String {
     let base_path = shell_quote_path(&cfg.base_path);
-    let range = format!(
-        "{}..{}",
-        base::base_ref(cfg),
-        AgentRef::new(name, cfg).branch_name()
-    );
+    let range = format!("{base}..{}", AgentRef::new(name, cfg).branch_name());
     format!(
         "cd {base_path} && git log '{}' -n {limit} -z \
          --format='%H%x1f%h%x1f%aI%x1f%cI%x1f%an%x1f%s'",
@@ -253,7 +249,7 @@ pub(crate) fn cmd_diff(
     let sync = base::sync_base(ssh, cfg, SyncMode::Command)?;
     sync.print_warnings(cfg);
     let output = ssh
-        .run(&diff_command(name, format, cfg))
+        .run(&diff_command(name, format, &sync.sha, cfg))
         .map_err(|e| agent.classify(e))?;
     match cfg.output_format {
         OutputFormat::Json => emit_json(&json_diff_result(name, &output, &sync))?,
@@ -310,9 +306,9 @@ pub(crate) fn cmd_git_log(
     sync.print_warnings(cfg);
     let json = matches!(cfg.output_format, OutputFormat::Json);
     let command = if json {
-        git_log_json_command(name, limit, cfg)
+        git_log_json_command(name, &sync.sha, limit, cfg)
     } else {
-        git_log_command(name, cfg)
+        git_log_command(name, &sync.sha, cfg)
     };
     let output = ssh.run(&command).map_err(|e| agent.classify(e))?;
     if json {
@@ -622,39 +618,38 @@ mod tests {
     #[test]
     fn diff_command_generates_git_diff() {
         let cfg = test_config();
-        let cmd = diff_command("my-task", DiffFormat::Default, &cfg);
-        assert_eq!(
-            cmd,
-            "cd ~/test-project && git diff origin/main...skulk-my-task"
-        );
+        let cmd = diff_command("my-task", DiffFormat::Default, "abc1234", &cfg);
+        assert_eq!(cmd, "cd ~/test-project && git diff abc1234...skulk-my-task");
     }
 
     #[test]
-    fn diff_command_uses_default_branch() {
-        let mut cfg = test_config();
-        cfg.default_branch = "develop".to_string();
-        let cmd = diff_command("my-task", DiffFormat::Default, &cfg);
-        assert!(cmd.contains("origin/develop...skulk-my-task"), "{cmd}");
+    fn diff_command_compares_against_the_synced_base_sha() {
+        let cfg = test_config();
+        let cmd = diff_command("my-task", DiffFormat::Default, MOCK_BASE_SHA, &cfg);
+        assert!(
+            cmd.ends_with(&format!(" {MOCK_BASE_SHA}...skulk-my-task")),
+            "{cmd}"
+        );
     }
 
     #[test]
     fn diff_command_uses_session_prefix() {
         let cfg = test_config();
-        let cmd = diff_command("feat", DiffFormat::Default, &cfg);
+        let cmd = diff_command("feat", DiffFormat::Default, "abc1234", &cfg);
         assert!(cmd.contains(&format!("{}feat", cfg.session_prefix)));
     }
 
     #[test]
     fn diff_command_uses_base_path() {
         let cfg = test_config();
-        let cmd = diff_command("feat", DiffFormat::Default, &cfg);
+        let cmd = diff_command("feat", DiffFormat::Default, "abc1234", &cfg);
         assert!(cmd.starts_with(&format!("cd {}", cfg.base_path)));
     }
 
     #[test]
     fn diff_command_default_has_no_format_flag() {
         let cfg = test_config();
-        let cmd = diff_command("my-task", DiffFormat::Default, &cfg);
+        let cmd = diff_command("my-task", DiffFormat::Default, "abc1234", &cfg);
         assert!(!cmd.contains("--stat"));
         assert!(!cmd.contains("--name-only"));
     }
@@ -662,20 +657,20 @@ mod tests {
     #[test]
     fn diff_command_stat_appends_stat_flag() {
         let cfg = test_config();
-        let cmd = diff_command("my-task", DiffFormat::Stat, &cfg);
+        let cmd = diff_command("my-task", DiffFormat::Stat, "abc1234", &cfg);
         assert_eq!(
             cmd,
-            "cd ~/test-project && git diff --stat origin/main...skulk-my-task"
+            "cd ~/test-project && git diff --stat abc1234...skulk-my-task"
         );
     }
 
     #[test]
     fn diff_command_name_only_appends_name_only_flag() {
         let cfg = test_config();
-        let cmd = diff_command("my-task", DiffFormat::NameOnly, &cfg);
+        let cmd = diff_command("my-task", DiffFormat::NameOnly, "abc1234", &cfg);
         assert_eq!(
             cmd,
-            "cd ~/test-project && git diff --name-only origin/main...skulk-my-task"
+            "cd ~/test-project && git diff --name-only abc1234...skulk-my-task"
         );
     }
 
@@ -740,7 +735,7 @@ mod tests {
             calls[0]
         );
         assert!(
-            calls[1].contains("git diff --stat origin/main...skulk-test"),
+            calls[1].contains(&format!("git diff --stat {MOCK_BASE_SHA}...skulk-test")),
             "{}",
             calls[1]
         );
@@ -1510,70 +1505,69 @@ mod tests {
     #[test]
     fn git_log_command_generates_git_log() {
         let cfg = test_config();
-        let cmd = git_log_command("my-task", &cfg);
+        let cmd = git_log_command("my-task", "abc1234", &cfg);
         assert_eq!(
             cmd,
-            "cd ~/test-project && git log origin/main..skulk-my-task --oneline"
+            "cd ~/test-project && git log abc1234..skulk-my-task --oneline"
         );
     }
 
     #[test]
-    fn git_log_command_uses_default_branch() {
-        let mut cfg = test_config();
-        cfg.default_branch = "develop".to_string();
-        let cmd = git_log_command("my-task", &cfg);
-        assert!(cmd.contains("origin/develop..skulk-my-task"), "{cmd}");
+    fn git_log_command_logs_against_the_synced_base_sha() {
+        let cfg = test_config();
+        let cmd = git_log_command("my-task", MOCK_BASE_SHA, &cfg);
+        assert!(
+            cmd.contains(&format!(" {MOCK_BASE_SHA}..skulk-my-task ")),
+            "{cmd}"
+        );
     }
 
     #[test]
     fn git_log_command_uses_session_prefix() {
         let cfg = test_config();
-        let cmd = git_log_command("feat", &cfg);
+        let cmd = git_log_command("feat", "abc1234", &cfg);
         assert!(cmd.contains(&format!("{}feat", cfg.session_prefix)));
     }
 
     #[test]
     fn git_log_command_uses_base_path() {
         let cfg = test_config();
-        let cmd = git_log_command("feat", &cfg);
+        let cmd = git_log_command("feat", "abc1234", &cfg);
         assert!(cmd.starts_with(&format!("cd {}", cfg.base_path)));
     }
 
     #[test]
     fn git_log_command_uses_two_dot_range() {
         let cfg = test_config();
-        let cmd = git_log_command("feat", &cfg);
-        assert!(cmd.contains("main..skulk-feat"));
-        assert!(!cmd.contains("main...skulk-feat"));
+        let cmd = git_log_command("feat", "abc1234", &cfg);
+        assert!(cmd.contains("abc1234..skulk-feat"));
+        assert!(!cmd.contains("abc1234...skulk-feat"));
     }
 
     #[test]
     fn git_log_command_includes_oneline_flag() {
         let cfg = test_config();
-        let cmd = git_log_command("feat", &cfg);
+        let cmd = git_log_command("feat", "abc1234", &cfg);
         assert!(cmd.contains("--oneline"));
     }
 
     #[test]
     fn git_log_json_command_limits_and_uses_nul_separated_format() {
         let cfg = test_config();
-        let cmd = git_log_json_command("feat", 5, &cfg);
+        let cmd = git_log_json_command("feat", "abc1234", 5, &cfg);
         assert!(
-            cmd.starts_with(
-                "cd \"$HOME\"/'test-project' && git log 'origin/main..skulk-feat' -n 5 -z"
-            ),
+            cmd.starts_with("cd \"$HOME\"/'test-project' && git log 'abc1234..skulk-feat' -n 5 -z"),
             "{cmd}"
         );
         assert!(cmd.contains("--format='%H%x1f%h%x1f%aI%x1f%cI%x1f%an%x1f%s'"));
     }
 
     #[test]
-    fn git_log_json_command_quotes_base_path_and_branch() {
+    fn git_log_json_command_quotes_base_path() {
         let mut cfg = test_config();
         cfg.base_path = "/srv/my proj's".into();
-        cfg.default_branch = "rel/1;x".into();
-        let cmd = git_log_json_command("feat", 1, &cfg);
-        assert!(cmd.starts_with("cd '/srv/my proj'\\''s' && git log 'origin/rel/1;x..skulk-feat'"));
+        let cmd = git_log_json_command("feat", "abc1234", 1, &cfg);
+        assert!(cmd.starts_with("cd '/srv/my proj'\\''s' && git log 'abc1234..skulk-feat'"));
     }
 
     #[test]
@@ -1663,7 +1657,7 @@ mod tests {
             calls[0]
         );
         assert!(
-            calls[1].contains("'origin/main..skulk-test'"),
+            calls[1].contains(&format!("'{MOCK_BASE_SHA}..skulk-test'")),
             "{}",
             calls[1]
         );
