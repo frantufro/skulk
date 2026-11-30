@@ -20,6 +20,9 @@ const FETCH_MAX_AGE_SECS: u32 = 30;
 /// Seconds to wait for a fetch before working from the last fetched ref.
 const FETCH_TIMEOUT_SECS: u32 = 15;
 
+/// Seconds `pull` waits for another command holding the base clone's lock.
+const PULL_LOCK_WAIT_SECS: u32 = 15;
+
 /// How eagerly to fetch and to wait for the base clone's lock.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum SyncMode {
@@ -27,6 +30,8 @@ pub(crate) enum SyncMode {
     /// [`FETCH_MAX_AGE_SECS`], and skip the local update if another command
     /// holds the lock.
     Command,
+    /// `pull`: always fetch, and wait for the lock.
+    Pull,
 }
 
 /// Why the local default branch was not brought up to date.
@@ -141,6 +146,7 @@ pub(crate) fn sync_base_command(cfg: &Config, mode: SyncMode) -> String {
     let base = base_ref(cfg);
     let (max_age, lock_flags) = match mode {
         SyncMode::Command => (FETCH_MAX_AGE_SECS, "-n".to_string()),
+        SyncMode::Pull => (0, format!("-w {PULL_LOCK_WAIT_SECS}")),
     };
     let timeout = FETCH_TIMEOUT_SECS;
     format!(
@@ -269,17 +275,25 @@ mod tests {
     }
 
     #[test]
-    fn sync_command_reuses_a_recent_fetch() {
-        let cmd = sync_base_command(&test_config(), SyncMode::Command);
+    fn sync_command_reuses_a_recent_fetch_except_for_pull() {
+        let cfg = test_config();
 
-        assert!(cmd.contains("-lt 30 ]"), "{cmd}");
+        let command = sync_base_command(&cfg, SyncMode::Command);
+        let pull = sync_base_command(&cfg, SyncMode::Pull);
+
+        assert!(command.contains("-lt 30 ]"), "{command}");
+        assert!(pull.contains("-lt 0 ]"), "{pull}");
     }
 
     #[test]
-    fn sync_command_skips_a_busy_lock() {
-        let cmd = sync_base_command(&test_config(), SyncMode::Command);
+    fn sync_command_skips_a_busy_lock_except_for_pull() {
+        let cfg = test_config();
 
-        assert!(cmd.contains("flock -n 9"), "{cmd}");
+        let command = sync_base_command(&cfg, SyncMode::Command);
+        let pull = sync_base_command(&cfg, SyncMode::Pull);
+
+        assert!(command.contains("flock -n 9"), "{command}");
+        assert!(pull.contains("flock -w 15 9"), "{pull}");
     }
 
     #[test]

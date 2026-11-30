@@ -852,7 +852,7 @@ mod tests {
     #[test]
     fn run_dispatches_pull() {
         let cfg = test_config();
-        let ssh = MockSsh::new(vec![Ok("exists".into()), Ok("Already up to date.".into())]);
+        let ssh = MockSsh::new(vec![Ok("exists".into()), mock_base_sync()]);
         let cli = Cli {
             no_color: true,
             json: false,
