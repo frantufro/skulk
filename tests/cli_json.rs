@@ -2150,3 +2150,69 @@ fn ship_describes_only_the_branch_diff_when_local_main_is_behind() {
         "upstream changes leaked: {input}"
     );
 }
+
+#[test]
+fn pull_fast_forwards_stale_local_main() {
+    let project = Project::with_base_clone();
+    let stale = project.base_rev("main");
+    let tip = project.advance_origin("upstream", 2);
+
+    let json = json_success(&project.skulk(&["pull"]));
+
+    assert_eq!(
+        json["base_updated"],
+        serde_json::json!({ "from": stale, "to": tip })
+    );
+    assert_eq!(project.base_rev("main"), tip);
+    assert_eq!(project.base_rev("HEAD"), tip, "checked-out main moved too");
+}
+
+#[test]
+fn pull_updates_main_not_the_checked_out_branch() {
+    let project = Project::with_base_clone();
+    git(&project.base_path(), &["checkout", "-q", "-b", "elsewhere"]);
+    let elsewhere = project.base_rev("elsewhere");
+    let tip = project.advance_origin("upstream", 1);
+
+    json_success(&project.skulk(&["pull"]));
+
+    assert_eq!(project.base_rev("main"), tip);
+    assert_eq!(project.base_rev("elsewhere"), elsewhere);
+}
+
+#[test]
+fn pull_refuses_to_merge_when_local_main_has_its_own_commits() {
+    let project = Project::with_base_clone();
+    project.advance_origin("upstream", 1);
+    git(
+        &project.base_path(),
+        &["commit", "-q", "--allow-empty", "-m", "local only"],
+    );
+    let local = project.base_rev("main");
+
+    let err = json_failure(&project.skulk(&["pull"]));
+
+    let message = err["error"].as_str().expect("error text");
+    assert!(message.contains("Cannot fast-forward"), "{message}");
+    assert!(message.contains("skulk pull --force"), "{message}");
+    assert_eq!(project.base_rev("main"), local, "no merge commit");
+}
+
+#[test]
+fn pull_refuses_when_the_base_clone_is_dirty() {
+    let project = Project::with_base_clone();
+    let base = project.base_path();
+    std::fs::write(base.join("tracked.txt"), "v1").expect("write tracked file");
+    git(&base, &["add", "tracked.txt"]);
+    git(&base, &["commit", "-q", "-m", "tracked"]);
+    git(&base, &["push", "-q", "origin", "main"]);
+    let before = project.base_rev("main");
+    project.advance_origin("upstream", 1);
+    std::fs::write(base.join("tracked.txt"), "local edit").expect("dirty the base clone");
+
+    let err = json_failure(&project.skulk(&["pull"]));
+
+    let message = err["error"].as_str().expect("error text");
+    assert!(message.contains("uncommitted changes"), "{message}");
+    assert_eq!(project.base_rev("main"), before);
+}
