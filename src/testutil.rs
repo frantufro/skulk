@@ -59,6 +59,16 @@ pub(crate) fn ssh_err(msg: &str) -> Result<String, SkulkError> {
     Err(SkulkError::SshFailed(msg.to_string()))
 }
 
+/// Sha that [`mock_base_sync`] reports for `origin/main`.
+pub(crate) const MOCK_BASE_SHA: &str = "0123456789abcdef0123456789abcdef01234567";
+
+/// Mock output of a base sync that found `origin/main` and changed nothing.
+// Returns `Result` so it can sit in a `MockSsh::new(vec![...])` response list.
+#[allow(clippy::unnecessary_wraps)]
+pub(crate) fn mock_base_sync() -> Result<String, SkulkError> {
+    Ok(format!("base\t{MOCK_BASE_SHA}\n"))
+}
+
 /// Builds a `Config` with known values for testing.
 pub(crate) fn test_config() -> Config {
     test_config_with_format(OutputFormat::Human)

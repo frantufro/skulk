@@ -1,5 +1,6 @@
 mod agent;
 mod agent_ref;
+mod base;
 mod commands;
 mod config;
 mod display;
@@ -748,8 +749,8 @@ pub(crate) fn run(
 mod tests {
     use super::*;
     use crate::testutil::{
-        MockLocalOps, MockSsh, mock_empty_inventory, mock_inventory, mock_inventory_single_agent,
-        mock_list_output, mock_status_output, ssh_ok, test_config,
+        MockLocalOps, MockSsh, mock_base_sync, mock_empty_inventory, mock_inventory,
+        mock_inventory_single_agent, mock_list_output, mock_status_output, ssh_ok, test_config,
     };
 
     fn confirm_yes(_: &str) -> bool {
@@ -959,7 +960,7 @@ mod tests {
     #[test]
     fn run_dispatches_diff() {
         let cfg = test_config();
-        let ssh = MockSsh::new(vec![Ok("diff output".into())]);
+        let ssh = MockSsh::new(vec![mock_base_sync(), Ok("diff output".into())]);
         let cli = Cli {
             no_color: true,
             json: false,
@@ -977,7 +978,7 @@ mod tests {
     #[test]
     fn run_dispatches_diff_stat() {
         let cfg = test_config();
-        let ssh = MockSsh::new(vec![Ok(" foo.rs | 2 +-".into())]);
+        let ssh = MockSsh::new(vec![mock_base_sync(), Ok(" foo.rs | 2 +-".into())]);
         let cli = Cli {
             no_color: true,
             json: false,
@@ -995,7 +996,7 @@ mod tests {
     #[test]
     fn run_dispatches_diff_name_only() {
         let cfg = test_config();
-        let ssh = MockSsh::new(vec![Ok("foo.rs".into())]);
+        let ssh = MockSsh::new(vec![mock_base_sync(), Ok("foo.rs".into())]);
         let cli = Cli {
             no_color: true,
             json: false,
@@ -1510,7 +1511,7 @@ mod tests {
     #[test]
     fn run_dispatches_git_log() {
         let cfg = test_config();
-        let ssh = MockSsh::new(vec![Ok("abc1234 first commit".into())]);
+        let ssh = MockSsh::new(vec![mock_base_sync(), Ok("abc1234 first commit".into())]);
         let cli = Cli {
             no_color: true,
             json: false,

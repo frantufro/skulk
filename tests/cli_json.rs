@@ -1317,7 +1317,7 @@ fn git_log_emits_empty_commits_for_a_branch_with_none() {
 
     let json = json_success(&out);
     assert_eq!(json["agent"], "quiet");
-    assert_eq!(json["base"], "main");
+    assert_eq!(json["base"], "origin/main");
     assert_eq!(json["commits"], serde_json::json!([]));
 }
 
@@ -1872,4 +1872,232 @@ fn exec_reports_a_setup_failure_apart_from_the_command_exit_code() {
         stderr.contains("Could not start the command") && stderr.contains("temp directory"),
         "stderr: {stderr}"
     );
+}
+
+// ── origin/<default_branch> as the base ─────────────────────────────────
+
+impl Project {
+    /// Push `count` commits to `origin/main` from a separate clone, so the
+    /// base clone does not know about them, and return the new tip.
+    fn advance_origin(&self, label: &str, count: u32) -> String {
+        let upstream = self.root.join("upstream");
+        if upstream.exists() {
+            git(&upstream, &["pull", "-q", "--ff-only", "origin", "main"]);
+        } else {
+            let origin = self.root.join("origin.git");
+            git(&self.root, &["clone", "-q", path(&origin), path(&upstream)]);
+        }
+        for i in 0..count {
+            let file = format!("{label}-{i}.txt");
+            std::fs::write(upstream.join(&file), "upstream").expect("write upstream file");
+            git(&upstream, &["add", &file]);
+            git(&upstream, &["commit", "-q", "-m", &file]);
+        }
+        git(&upstream, &["push", "-q", "origin", "HEAD:main"]);
+        git_output(&upstream, &["rev-parse", "HEAD"])
+    }
+
+    /// Stage an archived agent whose branch starts at the fetched
+    /// `origin/main`, with one commit adding `agent-<name>.txt`.
+    fn stage_agent_from_origin(&self, name: &str) {
+        let base = self.base_path();
+        let qualified = format!("skulk-{name}");
+        let worktree = self.root.join("worktrees").join(&qualified);
+        git(&base, &["fetch", "-q", "origin"]);
+        git(
+            &base,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "--no-track",
+                "-b",
+                &qualified,
+                path(&worktree),
+                "origin/main",
+            ],
+        );
+        let file = format!("agent-{name}.txt");
+        std::fs::write(worktree.join(&file), "agent").expect("write agent file");
+        git(&worktree, &["add", &file]);
+        git(&worktree, &["commit", "-q", "-m", &file]);
+    }
+
+    fn base_rev(&self, rev: &str) -> String {
+        git_output(&self.base_path(), &["rev-parse", rev])
+    }
+
+    /// Make `origin` unreachable for the base clone.
+    fn break_origin(&self) {
+        std::fs::rename(
+            self.root.join("origin.git"),
+            self.root.join("origin.git.gone"),
+        )
+        .expect("move origin away");
+    }
+
+    /// A project whose base clone's local `main` is behind `origin/main`, and
+    /// an agent `name` that branched from the newer origin tip. Returns the
+    /// old local `main`.
+    fn with_stale_main_and_agent(name: &str) -> (Self, String) {
+        let project = Self::with_base_clone();
+        let stale = project.base_rev("main");
+        project.advance_origin("upstream", 3);
+        project.stage_agent_from_origin(name);
+        (project, stale)
+    }
+}
+
+fn git_output(dir: &Path, args: &[&str]) -> String {
+    let out = Command::new("git")
+        .args(args)
+        .current_dir(dir)
+        .output()
+        .expect("run git");
+    assert!(
+        out.status.success(),
+        "git {args:?} failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8_lossy(&out.stdout).trim().to_string()
+}
+
+#[test]
+fn diff_shows_only_the_branch_changes_when_local_main_is_behind() {
+    let (project, stale) = Project::with_stale_main_and_agent("feat");
+    let tip = project.advance_origin("unfetched", 1);
+
+    let json = json_success(&project.skulk(&["diff", "feat", "--name-only"]));
+
+    assert_eq!(json["diff"], "agent-feat.txt");
+    assert_eq!(json["base"], "origin/main");
+    assert_eq!(json["base_sha"], tip.as_str());
+    assert_eq!(json["warnings"], serde_json::json!([]));
+    assert_eq!(
+        json["base_updated"],
+        serde_json::json!({ "from": stale, "to": tip })
+    );
+    assert_eq!(project.base_rev("main"), tip, "local main fast-forwarded");
+}
+
+#[test]
+fn git_log_shows_only_the_branch_commits_when_local_main_is_behind() {
+    let (project, _) = Project::with_stale_main_and_agent("feat");
+
+    let json = json_success(&project.skulk(&["git-log", "feat"]));
+
+    let subjects: Vec<&str> = json["commits"]
+        .as_array()
+        .expect("commits array")
+        .iter()
+        .filter_map(|c| c["subject"].as_str())
+        .collect();
+    assert_eq!(subjects, ["agent-feat.txt"]);
+    assert_eq!(json["base"], "origin/main");
+    assert_eq!(json["base_sha"], project.base_rev("origin/main").as_str());
+}
+
+#[test]
+fn diff_fetches_once_for_close_calls() {
+    let (project, _) = Project::with_stale_main_and_agent("feat");
+    json_success(&project.skulk(&["diff", "feat", "--stat"]));
+    let unseen = project.advance_origin("soon-after", 1);
+
+    let json = json_success(&project.skulk(&["diff", "feat"]));
+
+    assert_ne!(
+        json["base_sha"],
+        unseen.as_str(),
+        "second call reused the fetch"
+    );
+}
+
+#[test]
+fn diff_warns_and_uses_the_last_fetched_ref_when_origin_is_unreachable() {
+    let (project, _) = Project::with_stale_main_and_agent("feat");
+    let fetched = project.base_rev("origin/main");
+    project.break_origin();
+
+    let json = json_success(&project.skulk(&["diff", "feat", "--name-only"]));
+
+    assert_eq!(json["diff"], "agent-feat.txt");
+    assert_eq!(json["base_sha"], fetched.as_str());
+    let warnings = json["warnings"].as_array().expect("warnings array");
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    let warning = warnings[0].as_str().expect("warning text");
+    assert!(warning.contains("fetching origin/main failed"), "{warning}");
+}
+
+#[test]
+fn diff_warns_on_stderr_in_human_mode_when_origin_is_unreachable() {
+    let (project, _) = Project::with_stale_main_and_agent("feat");
+    project.break_origin();
+
+    let out = project.skulk_human(&["diff", "feat", "--name-only"]);
+
+    assert!(out.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout).trim(),
+        "agent-feat.txt"
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("Warning: fetching origin/main failed"),
+        "{stderr}"
+    );
+}
+
+#[test]
+fn diff_leaves_local_main_alone_when_it_has_its_own_commits() {
+    let (project, _) = Project::with_stale_main_and_agent("feat");
+    git(
+        &project.base_path(),
+        &["commit", "-q", "--allow-empty", "-m", "local only"],
+    );
+    let local = project.base_rev("main");
+
+    let json = json_success(&project.skulk(&["diff", "feat", "--name-only"]));
+
+    assert_eq!(json["diff"], "agent-feat.txt");
+    assert_eq!(json["base_updated"], serde_json::Value::Null);
+    let warning = json["warnings"][0].as_str().expect("warning");
+    assert!(
+        warning.contains("commits that are not on origin/main"),
+        "{warning}"
+    );
+    assert_eq!(project.base_rev("main"), local, "local main untouched");
+}
+
+#[test]
+fn diff_leaves_local_main_alone_when_the_base_clone_is_dirty() {
+    let project = Project::with_base_clone();
+    let base = project.base_path();
+    std::fs::write(base.join("tracked.txt"), "v1").expect("write tracked file");
+    git(&base, &["add", "tracked.txt"]);
+    git(&base, &["commit", "-q", "-m", "tracked"]);
+    git(&base, &["push", "-q", "origin", "main"]);
+    let stale = project.base_rev("main");
+    project.advance_origin("upstream", 1);
+    project.stage_agent_from_origin("feat");
+    std::fs::write(base.join("tracked.txt"), "local edit").expect("dirty the base clone");
+
+    let json = json_success(&project.skulk(&["diff", "feat", "--name-only"]));
+
+    assert_eq!(json["diff"], "agent-feat.txt");
+    let warning = json["warnings"][0].as_str().expect("warning");
+    assert!(warning.contains("uncommitted changes"), "{warning}");
+    assert_eq!(project.base_rev("main"), stale, "local main untouched");
+}
+
+#[test]
+fn diff_fast_forwards_local_main_when_another_branch_is_checked_out() {
+    let (project, _) = Project::with_stale_main_and_agent("feat");
+    git(&project.base_path(), &["checkout", "-q", "-b", "elsewhere"]);
+
+    let json = json_success(&project.skulk(&["diff", "feat", "--name-only"]));
+
+    let tip = project.base_rev("origin/main");
+    assert_eq!(json["base_updated"]["to"], tip.as_str());
+    assert_eq!(project.base_rev("main"), tip);
+    assert_eq!(project.base_rev("HEAD"), project.base_rev("elsewhere"));
 }
