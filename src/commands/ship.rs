@@ -430,7 +430,7 @@ mod tests {
         let calls = ssh.calls();
         assert_eq!(calls.len(), 4);
         assert!(calls[0].contains("command -v gh"));
-        assert!(calls[1].contains("git fetch -q origin main"));
+        assert!(calls[1].contains("git fetch -q origin \"$B\""));
         assert!(calls[2].contains("git push -u origin skulk-feat"));
         assert!(calls[3].contains("gh pr create"));
     }

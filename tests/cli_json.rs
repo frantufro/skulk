@@ -2216,3 +2216,62 @@ fn pull_refuses_when_the_base_clone_is_dirty() {
     assert!(message.contains("uncommitted changes"), "{message}");
     assert_eq!(project.base_rev("main"), before);
 }
+
+/// Holds the base clone's update lock, both the `flock` one (where `flock`
+/// is installed) and the `mkdir` fallback, until dropped.
+struct HeldBaseLock {
+    holder: Option<std::process::Child>,
+    dir: PathBuf,
+}
+
+impl HeldBaseLock {
+    fn hold(base: &Path) -> Self {
+        let file = base.join(".git/skulk-base.lock");
+        let dir = base.join(".git/skulk-base.lock.d");
+        std::fs::create_dir(&dir).expect("create mkdir lock");
+        let holder = Command::new("flock")
+            .arg(&file)
+            .args(["sleep", "60"])
+            .spawn()
+            .ok();
+        if holder.is_some() {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while Command::new("flock")
+                .args(["-n", path(&file), "true"])
+                .status()
+                .is_ok_and(|s| s.success())
+            {
+                assert!(
+                    Instant::now() < deadline,
+                    "flock holder never took the lock"
+                );
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
+        Self { holder, dir }
+    }
+}
+
+impl Drop for HeldBaseLock {
+    fn drop(&mut self) {
+        if let Some(holder) = &mut self.holder {
+            let _ = holder.kill();
+            let _ = holder.wait();
+        }
+        let _ = std::fs::remove_dir(&self.dir);
+    }
+}
+
+#[test]
+fn diff_skips_the_local_update_while_another_command_holds_the_lock() {
+    let (project, stale) = Project::with_stale_main_and_agent("feat");
+    let _lock = HeldBaseLock::hold(&project.base_path());
+
+    let json = json_success(&project.skulk(&["diff", "feat", "--name-only"]));
+
+    assert_eq!(json["diff"], "agent-feat.txt");
+    assert_eq!(json["base_sha"], project.base_rev("origin/main").as_str());
+    assert_eq!(json["base_updated"], serde_json::Value::Null);
+    assert_eq!(json["warnings"], serde_json::json!([]));
+    assert_eq!(project.base_rev("main"), stale, "local main untouched");
+}
