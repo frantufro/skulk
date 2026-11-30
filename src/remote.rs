@@ -486,14 +486,16 @@ fn opencode_plugin_source(session_name: &str) -> String {
 fn create_worktree_command(name: &str, cfg: &Config) -> String {
     let base_path = &cfg.base_path;
     let worktree_base = &cfg.worktree_base;
-    let default_branch = &cfg.default_branch;
+    let start = crate::base::base_ref(cfg);
     let agent = AgentRef::new(name, cfg);
     let worktree = agent.worktree_path(cfg);
     let branch = agent.branch_name();
-    // `-b {branch}` creates a fresh branch off the default branch for a brand-new agent.
+    // `-b {branch}` creates a fresh branch off `origin/<default_branch>` for a
+    // brand-new agent. `--no-track` keeps the agent's branch from tracking it:
+    // its upstream is set to its own remote branch when it is pushed.
     let base = format!(
         "mkdir -p {worktree_base} && cd {base_path} && \
-         git worktree add -b {branch} {worktree} {default_branch}"
+         git worktree add --no-track -b {branch} {worktree} {start}"
     );
     append_harness_hooks(base, name, cfg)
 }
@@ -732,9 +734,21 @@ mod tests {
         let cfg = test_config();
         let cmd = create_worktree_command("my-task", &cfg);
         assert!(cmd.contains("mkdir -p ~/test-project-worktrees"));
-        assert!(cmd.contains("git worktree add -b skulk-my-task"));
-        assert!(cmd.contains("~/test-project-worktrees/skulk-my-task"));
-        assert!(cmd.contains("main"));
+        assert!(cmd.contains("git worktree add --no-track -b skulk-my-task"));
+        assert!(
+            cmd.contains("~/test-project-worktrees/skulk-my-task origin/main"),
+            "{cmd}"
+        );
+    }
+
+    #[test]
+    fn create_worktree_command_branches_from_origin_default_branch() {
+        let mut cfg = test_config();
+        cfg.default_branch = "develop".into();
+
+        let cmd = create_worktree_command("my-task", &cfg);
+
+        assert!(cmd.contains("skulk-my-task origin/develop"), "{cmd}");
     }
 
     #[test]

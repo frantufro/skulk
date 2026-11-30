@@ -69,6 +69,16 @@ pub(crate) fn mock_base_sync() -> Result<String, SkulkError> {
     Ok(format!("base\t{MOCK_BASE_SHA}\n"))
 }
 
+/// The parsed form of [`mock_base_sync`].
+pub(crate) fn mock_base() -> crate::base::BaseSync {
+    crate::base::BaseSync {
+        base: "origin/main".into(),
+        sha: MOCK_BASE_SHA.into(),
+        updated: None,
+        warnings: vec![],
+    }
+}
+
 /// Builds a `Config` with known values for testing.
 pub(crate) fn test_config() -> Config {
     test_config_with_format(OutputFormat::Human)

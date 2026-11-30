@@ -2,6 +2,7 @@ use std::path::{Path, PathBuf};
 
 use crate::agent::Agent;
 use crate::agent_ref::AgentRef;
+use crate::base::{self, BaseSync, SyncMode};
 use crate::commands::prompt_source;
 use crate::config::{Config, DEFAULT_HARNESS, OutputFormat};
 use crate::display::emit_json;
@@ -172,9 +173,13 @@ pub(crate) fn create_agent_with_prompt(
     let inv = fetch_inventory(ssh, cfg).map_err(|e| agent.classify(e))?;
     agent.lifecycle(&inv).ensure_name_free(name)?;
 
-    // Step 3: Create worktree
-    remote::create_worktree(ssh, name, cfg)?;
+    // Step 3: Fetch origin/<default_branch> and create the worktree from it
+    let base = base::sync_base(ssh, cfg, SyncMode::Command)?;
     let mut warnings: Vec<String> = Vec::new();
+    for message in base.warning_messages() {
+        warn(cfg, &mut warnings, message.to_string());
+    }
+    remote::create_worktree(ssh, name, cfg)?;
 
     // Step 4: Upload local .env to worktree if present.
     // Non-fatal: if the copy fails, init.sh still runs but without the sourced vars.
@@ -266,7 +271,7 @@ pub(crate) fn create_agent_with_prompt(
             remote_control,
             prompt: prompt_status,
         };
-        emit_json(&json_new_result(name, &launch, &warnings, cfg))?;
+        emit_json(&json_new_result(name, &launch, &base, &warnings, cfg))?;
         return Ok(());
     }
 
@@ -330,11 +335,12 @@ pub(crate) struct LaunchSummary<'a> {
 pub(crate) fn json_new_result(
     name: &str,
     launch: &LaunchSummary,
+    base: &BaseSync,
     warnings: &[String],
     cfg: &Config,
 ) -> serde_json::Value {
     let agent = AgentRef::new(name, cfg);
-    serde_json::json!({
+    let mut value = serde_json::json!({
         "ok": true,
         "agent": name,
         "branch": agent.branch_name(),
@@ -345,15 +351,19 @@ pub(crate) fn json_new_result(
         "remote_control": launch.remote_control && cfg.harness == DEFAULT_HARNESS,
         "prompt": launch.prompt.key(),
         "warnings": warnings,
-    })
+    });
+    if let serde_json::Value::Object(map) = &mut value {
+        map.extend(base.json_fields());
+    }
+    value
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::testutil::{
-        MockSsh, assert_err, mock_empty_inventory, mock_inventory, mock_inventory_single_agent,
-        ssh_ok, test_config, test_config_json,
+        MockSsh, assert_err, mock_base, mock_base_sync, mock_empty_inventory, mock_inventory,
+        mock_inventory_single_agent, ssh_ok, test_config, test_config_json,
     };
 
     #[test]
@@ -362,6 +372,7 @@ mod tests {
         let ssh = MockSsh::new(vec![
             Ok("exists".into()),
             Ok(mock_empty_inventory()),
+            mock_base_sync(),                       // fetch origin/main
             ssh_ok(),                               // worktree
             ssh_ok(),                               // tmux create
             ssh_ok(),                               // persist prompt
@@ -384,8 +395,8 @@ mod tests {
         let _ = std::fs::remove_file(&prompt_file);
         assert!(result.is_ok());
         let calls = ssh.calls();
-        // Persist step lands between tmux-create (3) and send (5).
-        let persist_call = &calls[4];
+        // Persist step lands between tmux-create (4) and send (6).
+        let persist_call = &calls[5];
         assert!(
             persist_call.contains("~/.skulk/prompts/skulk-task.txt"),
             "persist step should target prompts dir, got: {persist_call}"
@@ -396,9 +407,9 @@ mod tests {
         );
         // send step follows.
         assert!(
-            calls[5].contains("tmux paste-buffer"),
+            calls[6].contains("tmux paste-buffer"),
             "send step should follow persist, got: {}",
-            calls[5]
+            calls[6]
         );
     }
 
@@ -415,9 +426,10 @@ mod tests {
         let ssh = MockSsh::new(vec![
             Ok("exists".into()),
             Ok(mock_empty_inventory()),
-            ssh_ok(), // worktree
-            ssh_ok(), // tmux create
-            ssh_ok(), // clear stale prompt
+            mock_base_sync(), // fetch origin/main
+            ssh_ok(),         // worktree
+            ssh_ok(),         // tmux create
+            ssh_ok(),         // clear stale prompt
         ]);
         assert!(
             cmd_new(
@@ -455,6 +467,7 @@ mod tests {
         let ssh = MockSsh::new(vec![
             Ok("exists".into()),
             Ok(mock_empty_inventory()),
+            mock_base_sync(),                               // fetch origin/main
             ssh_ok(),                                       // worktree
             ssh_ok(),                                       // tmux create
             Err(SkulkError::SshFailed("disk full".into())), // persist fails
@@ -484,9 +497,10 @@ mod tests {
         let ssh = MockSsh::new(vec![
             Ok("exists".into()),
             Ok(mock_empty_inventory()),
-            ssh_ok(), // worktree
-            ssh_ok(), // tmux create
-            ssh_ok(), // clear stale stored prompt
+            mock_base_sync(), // fetch origin/main
+            ssh_ok(),         // worktree
+            ssh_ok(),         // tmux create
+            ssh_ok(),         // clear stale stored prompt
         ]);
         assert!(
             cmd_new(
@@ -509,6 +523,7 @@ mod tests {
         let ssh = MockSsh::new(vec![
             Ok("exists".into()),
             Ok(mock_empty_inventory()),
+            mock_base_sync(),                       // fetch origin/main
             ssh_ok(),                               // worktree
             ssh_ok(),                               // tmux create
             ssh_ok(),                               // persist prompt
@@ -541,7 +556,7 @@ mod tests {
             prompt: PromptStatus::Delivered,
         };
 
-        let value = json_new_result("test", &launch, &[], &cfg);
+        let value = json_new_result("test", &launch, &mock_base(), &[], &cfg);
 
         assert_eq!(value["ok"], true);
         assert_eq!(value["agent"], "test");
@@ -565,7 +580,7 @@ mod tests {
         };
         let warnings = vec!["prompt delivery failed".to_string()];
 
-        let value = json_new_result("test", &launch, &warnings, &cfg);
+        let value = json_new_result("test", &launch, &mock_base(), &warnings, &cfg);
 
         assert_eq!(value["ok"], true);
         assert_eq!(value["prompt"], "failed");
@@ -586,7 +601,7 @@ mod tests {
             prompt: PromptStatus::NotSent,
         };
 
-        let value = json_new_result("test", &launch, &[], &cfg);
+        let value = json_new_result("test", &launch, &mock_base(), &[], &cfg);
 
         assert_eq!(value["prompt"], "none");
     }
@@ -597,9 +612,10 @@ mod tests {
         let ssh = MockSsh::new(vec![
             Ok("exists".into()),
             Ok(mock_empty_inventory()),
-            ssh_ok(), // worktree
-            ssh_ok(), // tmux create
-            ssh_ok(), // persist prompt
+            mock_base_sync(), // fetch origin/main
+            ssh_ok(),         // worktree
+            ssh_ok(),         // tmux create
+            ssh_ok(),         // persist prompt
             Err(SkulkError::SshFailed("send-keys failed".into())),
         ]);
         let prompt_file = std::env::temp_dir().join("skulk_cmd_new_json_delivery_fails.txt");
@@ -649,9 +665,10 @@ mod tests {
         let ssh = MockSsh::new(vec![
             Ok("exists".into()),
             Ok(mock_empty_inventory()),
-            ssh_ok(), // worktree
-            ssh_ok(), // tmux create
-            ssh_ok(), // clear stale stored prompt
+            mock_base_sync(), // fetch origin/main
+            ssh_ok(),         // worktree
+            ssh_ok(),         // tmux create
+            ssh_ok(),         // clear stale stored prompt
         ]);
         assert!(
             cmd_new(
@@ -667,8 +684,8 @@ mod tests {
             )
             .is_ok()
         );
-        // Fourth SSH call is the tmux-create command; verify the flag landed there.
-        let tmux_call = &ssh.calls()[3];
+        // Fifth SSH call is the tmux-create command; verify the flag landed there.
+        let tmux_call = &ssh.calls()[4];
         assert!(
             tmux_call.contains("--remote-control skulk-test"),
             "tmux launch command should include --remote-control when flag is true, got: {tmux_call}"
@@ -681,9 +698,10 @@ mod tests {
         let ssh = MockSsh::new(vec![
             Ok("exists".into()),
             Ok(mock_empty_inventory()),
-            ssh_ok(), // worktree
-            ssh_ok(), // tmux create
-            ssh_ok(), // clear stale stored prompt
+            mock_base_sync(), // fetch origin/main
+            ssh_ok(),         // worktree
+            ssh_ok(),         // tmux create
+            ssh_ok(),         // clear stale stored prompt
         ]);
         assert!(
             cmd_new(
@@ -698,7 +716,7 @@ mod tests {
             )
             .is_ok()
         );
-        let tmux_call = &ssh.calls()[3];
+        let tmux_call = &ssh.calls()[4];
         assert!(
             !tmux_call.contains("--remote-control"),
             "tmux launch command should omit --remote-control when flag is false, got: {tmux_call}"
@@ -711,9 +729,10 @@ mod tests {
         let ssh = MockSsh::new(vec![
             Ok("exists".into()),
             Ok(mock_empty_inventory()),
-            ssh_ok(), // worktree
-            ssh_ok(), // tmux create
-            ssh_ok(), // clear stale stored prompt
+            mock_base_sync(), // fetch origin/main
+            ssh_ok(),         // worktree
+            ssh_ok(),         // tmux create
+            ssh_ok(),         // clear stale stored prompt
         ]);
         assert!(
             cmd_new(
@@ -729,7 +748,7 @@ mod tests {
             )
             .is_ok()
         );
-        let tmux_call = &ssh.calls()[3];
+        let tmux_call = &ssh.calls()[4];
         assert!(
             tmux_call.contains("--model opus"),
             "tmux launch command should include --model opus, got: {tmux_call}"
@@ -768,9 +787,10 @@ mod tests {
         let ssh = MockSsh::new(vec![
             Ok("exists".into()),
             Ok(mock_empty_inventory()),
-            ssh_ok(), // worktree
-            ssh_ok(), // tmux create
-            ssh_ok(), // clear stale stored prompt
+            mock_base_sync(), // fetch origin/main
+            ssh_ok(),         // worktree
+            ssh_ok(),         // tmux create
+            ssh_ok(),         // clear stale stored prompt
         ]);
         assert!(
             cmd_new(
@@ -786,7 +806,7 @@ mod tests {
             )
             .is_ok()
         );
-        let tmux_call = &ssh.calls()[3];
+        let tmux_call = &ssh.calls()[4];
         assert!(
             tmux_call.contains("--allowed-tools Bash"),
             "tmux launch command should include extra claude_args, got: {tmux_call}"
@@ -898,6 +918,7 @@ mod tests {
         let ssh = MockSsh::new(vec![
             Ok("exists".into()),
             Ok(mock_empty_inventory()),
+            mock_base_sync(), // fetch origin/main
             ssh_ok(),
             Err(SkulkError::SshFailed("send-keys failed".into())),
             ssh_ok(),
@@ -917,9 +938,9 @@ mod tests {
 
         assert!(result.is_err());
         let calls = ssh.calls();
-        assert_eq!(calls.len(), 6, "got: {calls:?}");
-        assert!(calls[4].contains("tmux kill-session -t skulk-test"));
-        assert!(calls[5].contains("git worktree remove --force"));
+        assert_eq!(calls.len(), 7, "got: {calls:?}");
+        assert!(calls[5].contains("tmux kill-session -t skulk-test"));
+        assert!(calls[6].contains("git worktree remove --force"));
     }
 
     #[test]
@@ -928,6 +949,7 @@ mod tests {
         let ssh = MockSsh::new(vec![
             Ok("exists".into()),
             Ok(mock_empty_inventory()),
+            mock_base_sync(), // fetch origin/main
             ssh_ok(),
             Err(SkulkError::SshFailed("tmux creation failed".into())),
             ssh_ok(), // kill partial session
@@ -954,9 +976,10 @@ mod tests {
         let ssh = MockSsh::new(vec![
             Ok("exists".into()),
             Ok(mock_empty_inventory()),
-            ssh_ok(), // worktree
-            ssh_ok(), // tmux create
-            ssh_ok(), // persist prompt
+            mock_base_sync(), // fetch origin/main
+            ssh_ok(),         // worktree
+            ssh_ok(),         // tmux create
+            ssh_ok(),         // persist prompt
             Err(SkulkError::SshFailed("send-keys failed".into())),
         ]);
         let prompt_file = std::env::temp_dir().join("skulk_cmd_new_prompt_delivery_fails.txt");
@@ -984,9 +1007,10 @@ mod tests {
         let ssh = MockSsh::new(vec![
             Ok("exists".into()),
             Ok(mock_empty_inventory()),
-            ssh_ok(), // worktree
-            ssh_ok(), // tmux create
-            ssh_ok(), // clear stale stored prompt (no prompt provided)
+            mock_base_sync(), // fetch origin/main
+            ssh_ok(),         // worktree
+            ssh_ok(),         // tmux create
+            ssh_ok(),         // clear stale stored prompt (no prompt provided)
         ]);
         let env_path = std::path::PathBuf::from("/tmp/some/.skulk/.env");
         assert!(
@@ -1018,9 +1042,10 @@ mod tests {
         let ssh = MockSsh::new(vec![
             Ok("exists".into()),
             Ok(mock_empty_inventory()),
-            ssh_ok(), // worktree
-            ssh_ok(), // tmux create
-            ssh_ok(), // clear stale stored prompt
+            mock_base_sync(), // fetch origin/main
+            ssh_ok(),         // worktree
+            ssh_ok(),         // tmux create
+            ssh_ok(),         // clear stale stored prompt
         ]);
         assert!(
             cmd_new(
@@ -1048,9 +1073,10 @@ mod tests {
         let ssh = MockSsh::new(vec![
             Ok("exists".into()),
             Ok(mock_empty_inventory()),
-            ssh_ok(), // worktree
-            ssh_ok(), // tmux create
-            ssh_ok(), // clear stale stored prompt
+            mock_base_sync(), // fetch origin/main
+            ssh_ok(),         // worktree
+            ssh_ok(),         // tmux create
+            ssh_ok(),         // clear stale stored prompt
         ])
         .with_upload_responses(vec![Err(SkulkError::SshFailed("scp blew up".into()))]);
         let env_path = std::path::PathBuf::from("/tmp/.skulk/.env");
