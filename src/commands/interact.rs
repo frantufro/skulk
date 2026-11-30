@@ -1,15 +1,16 @@
 use std::path::Path;
-use std::time::Duration;
 
 use crate::agent::Agent;
 use crate::agent_ref::AgentRef;
+use crate::base::{self, BaseSync, SyncMode};
 use crate::commands::prompt_source;
 use crate::config::{Config, OutputFormat};
 use crate::display::emit_json;
 use crate::error::SkulkError;
-use crate::remote::{self, mark_busy_command};
+use crate::remote::{self, mark_pending_command};
 use crate::ssh::Ssh;
-use crate::util::{shell_escape, validate_window_name};
+use crate::submit::{Submission, SubmitPacing, confirm_submission, settle_delay, sleep_arg};
+use crate::util::{shell_escape, shell_quote_path, validate_window_name};
 
 /// Output format for `skulk diff`, mapped from the mutually-exclusive CLI flags.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -55,10 +56,15 @@ pub(crate) fn resolve_send_prompt(
 /// the bare session, so the user always lands on the harness. Attaching to a
 /// window target also makes it the session's current window, so a `server`
 /// window someone left active is switched away from for every attached client.
+///
+/// It first hides the status line, so sessions created before skulk did that
+/// at creation lose it too. That step is `;`-chained: a cosmetic option must
+/// never stop the attach.
 pub(crate) fn connect_command(name: &str, cfg: &Config) -> String {
-    let agent = AgentRef::new(name, cfg);
-    let resolve = remote::resolve_agent_window(&agent.session_name());
-    format!("{resolve} && tmux attach-session -t \"$skulk_win\"")
+    let session = AgentRef::new(name, cfg).session_name();
+    let hide_status = remote::hide_status_line_command(&session);
+    let resolve = remote::resolve_agent_window(&session);
+    format!("{hide_status}; {resolve} && tmux attach-session -t \"$skulk_win\"")
 }
 
 /// Build the SSH command to detach all clients from an agent's tmux session.
@@ -67,10 +73,10 @@ pub(crate) fn disconnect_command(name: &str, cfg: &Config) -> String {
     format!("tmux detach-client -s {}", agent.session_name())
 }
 
-/// Build the SSH command to diff an agent's branch against the default branch.
-pub(crate) fn diff_command(name: &str, format: DiffFormat, cfg: &Config) -> String {
+/// Build the SSH command to diff an agent's branch against `base`, the
+/// `origin/<default_branch>` sha from [`base::sync_base`].
+pub(crate) fn diff_command(name: &str, format: DiffFormat, base: &str, cfg: &Config) -> String {
     let base_path = &cfg.base_path;
-    let default_branch = &cfg.default_branch;
     let agent = AgentRef::new(name, cfg);
     let extra = match format {
         DiffFormat::Default => "",
@@ -78,7 +84,7 @@ pub(crate) fn diff_command(name: &str, format: DiffFormat, cfg: &Config) -> Stri
         DiffFormat::NameOnly => " --name-only",
     };
     format!(
-        "cd {base_path} && git diff{extra} {default_branch}...{}",
+        "cd {base_path} && git diff{extra} {base}...{}",
         agent.branch_name()
     )
 }
@@ -93,22 +99,83 @@ pub(crate) fn push_command(name: &str, cfg: &Config) -> String {
     )
 }
 
-/// Build the SSH command to show `git log` of an agent's branch against the default branch.
-pub(crate) fn git_log_command(name: &str, cfg: &Config) -> String {
+/// Build the SSH command to show `git log` of an agent's branch against
+/// `base`, the `origin/<default_branch>` sha from [`base::sync_base`].
+pub(crate) fn git_log_command(name: &str, base: &str, cfg: &Config) -> String {
     let base_path = &cfg.base_path;
-    let default_branch = &cfg.default_branch;
     let agent = AgentRef::new(name, cfg);
     format!(
-        "cd {base_path} && git log {default_branch}..{} --oneline",
+        "cd {base_path} && git log {base}..{} --oneline",
         agent.branch_name()
     )
 }
 
-/// Build the SSH command to capture the visible pane content of an agent's tmux session.
-///
-/// Used by both `logs` (snapshot mode) and `send` (delivery verification).
-pub(crate) fn capture_pane_command(name: &str, cfg: &Config) -> String {
-    logs_command(name, None, None, cfg)
+/// Field separator inside a `git log -z` record (ASCII unit separator).
+const GIT_LOG_FIELD_SEP: char = '\u{1f}';
+
+/// Number of fields in one `git log` JSON record.
+const GIT_LOG_FIELDS: usize = 6;
+
+/// Build the SSH command for `git-log --json`: one NUL-terminated record per
+/// commit, fields split by the unit separator. The subject comes last so that
+/// [`json_git_log_result`] can keep it whole even if it contains the separator.
+pub(crate) fn git_log_json_command(name: &str, base: &str, limit: u32, cfg: &Config) -> String {
+    let base_path = shell_quote_path(&cfg.base_path);
+    let range = format!("{base}..{}", AgentRef::new(name, cfg).branch_name());
+    format!(
+        "cd {base_path} && git log '{}' -n {limit} -z \
+         --format='%H%x1f%h%x1f%aI%x1f%cI%x1f%an%x1f%s'",
+        shell_escape(&range)
+    )
+}
+
+/// Parse the output of [`git_log_json_command`] into the `git-log --json` payload.
+pub(crate) fn json_git_log_result(
+    name: &str,
+    sync: &BaseSync,
+    output: &str,
+) -> Result<serde_json::Value, SkulkError> {
+    let mut commits = Vec::new();
+    for record in output.split('\0').map(|r| r.trim_matches('\n')) {
+        if record.is_empty() {
+            continue;
+        }
+        let fields: Vec<&str> = record.splitn(GIT_LOG_FIELDS, GIT_LOG_FIELD_SEP).collect();
+        let [sha, short, authored_at, committed_at, author, subject] = fields[..] else {
+            return Err(SkulkError::SshFailed(format!(
+                "Unexpected git log record: {record:?}"
+            )));
+        };
+        commits.push(serde_json::json!({
+            "sha": sha,
+            "short": short,
+            "subject": subject,
+            "author": author,
+            "authored_at": authored_at,
+            "committed_at": committed_at,
+        }));
+    }
+    Ok(with_base_fields(
+        serde_json::json!({
+            "v": crate::display::JSON_SCHEMA_VERSION,
+            "agent": name,
+            "commits": commits,
+        }),
+        sync,
+    ))
+}
+
+/// Add the base ref, its sha, any update of the local default branch and the
+/// sync's warnings to a JSON result object.
+pub(crate) fn with_base_fields(mut value: serde_json::Value, sync: &BaseSync) -> serde_json::Value {
+    if let serde_json::Value::Object(map) = &mut value {
+        map.extend(sync.json_fields());
+        map.insert(
+            "warnings".into(),
+            sync.warning_messages().collect::<Vec<_>>().into(),
+        );
+    }
+    value
 }
 
 /// Build the SSH command to capture N lines of scrollback from an agent's tmux session.
@@ -148,28 +215,30 @@ pub(crate) fn archive_reason_command(session_name: &str, reason: &str) -> String
 /// Unlike `agent_send_prompt_command()` (in new.rs) which includes a startup delay,
 /// this targets an already-running agent -- no delay needed.
 ///
-/// The chain starts by writing `busy` to the idle marker (see
-/// [`mark_busy_command`]) so a subsequent `skulk wait` can't race past a
+/// The chain starts by writing `pending` to the idle marker (see
+/// [`mark_pending_command`]) so a subsequent `skulk wait` can't race past a
 /// stale `idle` marker while the agent's own `UserPromptSubmit` hook is
 /// still propagating. Then splits the actual send into two `tmux send-keys`
-/// calls with a short sleep in between: the first types the prompt text,
-/// the second submits with Enter. The gap defeats Claude Code's
-/// paste-detection, which otherwise swallows the trailing Enter as a
-/// newline inside the input box instead of submitting.
+/// calls with a sleep in between, longer for a larger prompt (see
+/// [`settle_delay`]): the first types the prompt text, the second submits
+/// with Enter. The gap defeats Claude Code's paste-detection, which
+/// otherwise swallows the trailing Enter as a newline inside the input box
+/// instead of submitting.
 pub(crate) fn send_command(name: &str, prompt: &str, cfg: &Config) -> String {
     let escaped = shell_escape(prompt);
     let session_name = AgentRef::new(name, cfg).session_name();
-    let mark_busy = mark_busy_command(&session_name);
+    let mark_pending = mark_pending_command(&session_name);
     let resolve = remote::resolve_agent_window(&session_name);
+    let settle = sleep_arg(settle_delay(prompt.len()));
     format!(
-        "{mark_busy} && {resolve} && \
+        "{mark_pending} && {resolve} && \
          tmux send-keys -t \"$skulk_win\" '{escaped}' && \
-         sleep 0.1 && \
+         sleep {settle} && \
          tmux send-keys -t \"$skulk_win\" Enter"
     )
 }
 
-/// Show `git diff` between the default branch and an agent's branch.
+/// Show `git diff` between `origin/<default_branch>` and an agent's branch.
 pub(crate) fn cmd_diff(
     ssh: &impl Ssh,
     name: &str,
@@ -177,17 +246,21 @@ pub(crate) fn cmd_diff(
     cfg: &Config,
 ) -> Result<(), SkulkError> {
     let agent = Agent::resolve(name, cfg)?;
+    let sync = base::sync_base(ssh, cfg, SyncMode::Command)?;
+    sync.print_warnings(cfg);
     let output = ssh
-        .run(&diff_command(name, format, cfg))
+        .run(&diff_command(name, format, &sync.sha, cfg))
         .map_err(|e| agent.classify(e))?;
     match cfg.output_format {
-        OutputFormat::Json => emit_json(&serde_json::json!({
-            "agent": name,
-            "diff": output,
-        })),
+        OutputFormat::Json => emit_json(&json_diff_result(name, &output, &sync))?,
         OutputFormat::Human => print!("{output}"),
     }
     Ok(())
+}
+
+/// Build the JSON result for `diff`.
+pub(crate) fn json_diff_result(name: &str, diff: &str, sync: &BaseSync) -> serde_json::Value {
+    with_base_fields(serde_json::json!({ "agent": name, "diff": diff }), sync)
 }
 
 /// Push an agent's branch to `origin` with upstream tracking.
@@ -197,7 +270,7 @@ pub(crate) fn cmd_push(ssh: &impl Ssh, name: &str, cfg: &Config) -> Result<(), S
         .run(&push_command(name, cfg))
         .map_err(|e| agent.classify(e))?;
     match cfg.output_format {
-        OutputFormat::Json => emit_json(&json_push_result(name, cfg, &output)),
+        OutputFormat::Json => emit_json(&json_push_result(name, cfg, &output))?,
         OutputFormat::Human => {
             if !output.is_empty() {
                 print!("{output}");
@@ -220,12 +293,29 @@ pub(crate) fn json_push_result(name: &str, cfg: &Config, output: &str) -> serde_
 }
 
 /// Show `git log` of commits on an agent's branch not in the default branch.
-pub(crate) fn cmd_git_log(ssh: &impl Ssh, name: &str, cfg: &Config) -> Result<(), SkulkError> {
+///
+/// `limit` caps the commits in the JSON output only; text output is unchanged.
+pub(crate) fn cmd_git_log(
+    ssh: &impl Ssh,
+    name: &str,
+    limit: u32,
+    cfg: &Config,
+) -> Result<(), SkulkError> {
     let agent = Agent::resolve(name, cfg)?;
-    let output = ssh
-        .run(&git_log_command(name, cfg))
-        .map_err(|e| agent.classify(e))?;
-    print!("{output}");
+    let sync = base::sync_base(ssh, cfg, SyncMode::Command)?;
+    sync.print_warnings(cfg);
+    let json = matches!(cfg.output_format, OutputFormat::Json);
+    let command = if json {
+        git_log_json_command(name, &sync.sha, limit, cfg)
+    } else {
+        git_log_command(name, &sync.sha, cfg)
+    };
+    let output = ssh.run(&command).map_err(|e| agent.classify(e))?;
+    if json {
+        emit_json(&json_git_log_result(name, &sync, &output)?)?;
+    } else {
+        print!("{output}");
+    }
     Ok(())
 }
 
@@ -291,7 +381,7 @@ pub(crate) fn cmd_logs(
             if let Some(w) = window {
                 doc["window"] = w.into();
             }
-            emit_json(&doc);
+            emit_json(&doc)?;
         }
         OutputFormat::Human => print!("{output}"),
     }
@@ -339,7 +429,7 @@ pub(crate) fn cmd_restart_window(
             "agent": name,
             "window": window,
             "restarted": true,
-        })),
+        }))?,
         OutputFormat::Human => eprintln!("Restarted window '{window}' of agent '{name}'."),
     }
     Ok(())
@@ -370,7 +460,7 @@ pub(crate) fn cmd_archive(
 ) -> Result<(), SkulkError> {
     let warnings = archive_agent(ssh, name, reason, cfg)?;
     match cfg.output_format {
-        OutputFormat::Json => emit_json(&json_archive_result(name, reason, &warnings, cfg)),
+        OutputFormat::Json => emit_json(&json_archive_result(name, reason, &warnings, cfg))?,
         OutputFormat::Human => {
             for warning in &warnings {
                 eprintln!("Warning: {warning}");
@@ -461,46 +551,58 @@ pub(crate) fn cmd_transcript(
     Ok(())
 }
 
-/// Send a prompt to a running agent with delivery verification.
+/// Send a prompt to a running agent and confirm the harness submitted it,
+/// pressing Enter again while it has not (see [`confirm_submission`]).
 ///
-/// `verify_delay` controls how long to wait before checking pane content changed.
-/// Production callers should use 500ms; tests can pass `Duration::ZERO`.
+/// A prompt left in the input box is reported, not an error: it reached the
+/// agent, and the user can submit it by hand.
 pub(crate) fn cmd_send(
     ssh: &impl Ssh,
     name: &str,
     prompt: &str,
     cfg: &Config,
-    verify_delay: Duration,
+    pacing: &SubmitPacing,
 ) -> Result<(), SkulkError> {
     let agent = Agent::resolve(name, cfg)?;
     let session_name = agent.session_name();
-    let before = ssh
-        .run(&capture_pane_command(name, cfg))
-        .map_err(|e| agent.classify(e))?;
     ssh.run(&send_command(name, prompt, cfg))
         .map_err(|e| agent.classify(e))?;
-    std::thread::sleep(verify_delay);
-    match ssh.run(&capture_pane_command(name, cfg)) {
-        Ok(after) if after == before => {
-            eprintln!(
-                "Warning: Prompt sent to {session_name} but delivery could not be confirmed."
-            );
-        }
-        Ok(_) => {
-            eprintln!("Prompt delivered to {session_name}.");
-        }
-        Err(_) => {
-            eprintln!("Warning: Prompt sent, but post-send verification failed.");
-        }
+    let submission = confirm_submission(ssh, &session_name, prompt, cfg, pacing);
+    if cfg.output_format == OutputFormat::Json {
+        emit_json(&json_send_result(name, submission))?;
+        return Ok(());
+    }
+    match submission {
+        Submission::Submitted => eprintln!("Prompt delivered to {session_name}."),
+        Submission::NotSubmitted => eprintln!(
+            "Warning: Prompt typed into {session_name} but not submitted; it is still in the \
+             input box. Attach with `skulk connect {name}` and press Enter (don't re-send it: \
+             `send` would append)."
+        ),
     }
     Ok(())
+}
+
+/// Build the JSON result for `send`. `ok` is true once the prompt reached the
+/// agent's input box; `prompt` says whether the harness submitted it.
+fn json_send_result(name: &str, submission: Submission) -> serde_json::Value {
+    let prompt = match submission {
+        Submission::Submitted => "delivered",
+        Submission::NotSubmitted => "not_submitted",
+    };
+    serde_json::json!({"ok": true, "agent": name, "prompt": prompt})
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::base::{BaseWarning, WarningKind};
+    use crate::submit::probe_frame;
     use crate::testutil::PrivateTmux;
-    use crate::testutil::{MockSsh, assert_err, ssh_err, ssh_ok, test_config, test_config_json};
+    use crate::testutil::{
+        MOCK_BASE_SHA, MockSsh, assert_err, mock_base, mock_base_sync, ssh_err, ssh_ok,
+        test_config, test_config_json,
+    };
 
     #[test]
     fn connect_command_generates_tmux_attach() {
@@ -508,43 +610,46 @@ mod tests {
         let cmd = connect_command("my-task", &cfg);
         assert_eq!(
             cmd,
-            "skulk_win=$(tmux list-windows -t skulk-my-task -F '#{window_name}' 2>/dev/null | grep -qx agent && echo skulk-my-task:agent || echo 'skulk-my-task:^') && tmux attach-session -t \"$skulk_win\""
+            "tmux set-option -t skulk-my-task status off; \
+             skulk_win=$(tmux list-windows -t skulk-my-task -F '#{window_name}' 2>/dev/null | grep -qx agent && echo skulk-my-task:agent || echo 'skulk-my-task:^') && tmux attach-session -t \"$skulk_win\""
         );
     }
 
     #[test]
     fn diff_command_generates_git_diff() {
         let cfg = test_config();
-        let cmd = diff_command("my-task", DiffFormat::Default, &cfg);
-        assert_eq!(cmd, "cd ~/test-project && git diff main...skulk-my-task");
+        let cmd = diff_command("my-task", DiffFormat::Default, "abc1234", &cfg);
+        assert_eq!(cmd, "cd ~/test-project && git diff abc1234...skulk-my-task");
     }
 
     #[test]
-    fn diff_command_uses_default_branch() {
-        let mut cfg = test_config();
-        cfg.default_branch = "develop".to_string();
-        let cmd = diff_command("my-task", DiffFormat::Default, &cfg);
-        assert!(cmd.contains("develop...skulk-my-task"));
+    fn diff_command_compares_against_the_synced_base_sha() {
+        let cfg = test_config();
+        let cmd = diff_command("my-task", DiffFormat::Default, MOCK_BASE_SHA, &cfg);
+        assert!(
+            cmd.ends_with(&format!(" {MOCK_BASE_SHA}...skulk-my-task")),
+            "{cmd}"
+        );
     }
 
     #[test]
     fn diff_command_uses_session_prefix() {
         let cfg = test_config();
-        let cmd = diff_command("feat", DiffFormat::Default, &cfg);
+        let cmd = diff_command("feat", DiffFormat::Default, "abc1234", &cfg);
         assert!(cmd.contains(&format!("{}feat", cfg.session_prefix)));
     }
 
     #[test]
     fn diff_command_uses_base_path() {
         let cfg = test_config();
-        let cmd = diff_command("feat", DiffFormat::Default, &cfg);
+        let cmd = diff_command("feat", DiffFormat::Default, "abc1234", &cfg);
         assert!(cmd.starts_with(&format!("cd {}", cfg.base_path)));
     }
 
     #[test]
     fn diff_command_default_has_no_format_flag() {
         let cfg = test_config();
-        let cmd = diff_command("my-task", DiffFormat::Default, &cfg);
+        let cmd = diff_command("my-task", DiffFormat::Default, "abc1234", &cfg);
         assert!(!cmd.contains("--stat"));
         assert!(!cmd.contains("--name-only"));
     }
@@ -552,61 +657,107 @@ mod tests {
     #[test]
     fn diff_command_stat_appends_stat_flag() {
         let cfg = test_config();
-        let cmd = diff_command("my-task", DiffFormat::Stat, &cfg);
+        let cmd = diff_command("my-task", DiffFormat::Stat, "abc1234", &cfg);
         assert_eq!(
             cmd,
-            "cd ~/test-project && git diff --stat main...skulk-my-task"
+            "cd ~/test-project && git diff --stat abc1234...skulk-my-task"
         );
     }
 
     #[test]
     fn diff_command_name_only_appends_name_only_flag() {
         let cfg = test_config();
-        let cmd = diff_command("my-task", DiffFormat::NameOnly, &cfg);
+        let cmd = diff_command("my-task", DiffFormat::NameOnly, "abc1234", &cfg);
         assert_eq!(
             cmd,
-            "cd ~/test-project && git diff --name-only main...skulk-my-task"
+            "cd ~/test-project && git diff --name-only abc1234...skulk-my-task"
         );
     }
 
     #[test]
     fn cmd_diff_succeeds_and_prints_output() {
         let cfg = test_config();
-        let ssh = MockSsh::new(vec![Ok("diff --git a/foo b/foo\n+hello".into())]);
+        let ssh = MockSsh::new(vec![
+            mock_base_sync(),
+            Ok("diff --git a/foo b/foo\n+hello".into()),
+        ]);
         assert!(cmd_diff(&ssh, "test", DiffFormat::Default, &cfg).is_ok());
     }
 
     #[test]
     fn cmd_diff_returns_empty_output_when_no_changes() {
         let cfg = test_config();
-        let ssh = MockSsh::new(vec![ssh_ok()]);
+        let ssh = MockSsh::new(vec![mock_base_sync(), ssh_ok()]);
         assert!(cmd_diff(&ssh, "test", DiffFormat::Default, &cfg).is_ok());
     }
 
     #[test]
     fn cmd_diff_stat_succeeds_and_prints_output() {
         let cfg = test_config();
-        let ssh = MockSsh::new(vec![Ok(" foo.rs | 2 +-\n 1 file changed".into())]);
+        let ssh = MockSsh::new(vec![
+            mock_base_sync(),
+            Ok(" foo.rs | 2 +-\n 1 file changed".into()),
+        ]);
         assert!(cmd_diff(&ssh, "test", DiffFormat::Stat, &cfg).is_ok());
     }
 
     #[test]
     fn cmd_diff_name_only_succeeds_and_prints_output() {
         let cfg = test_config();
-        let ssh = MockSsh::new(vec![Ok("foo.rs\nbar.rs".into())]);
+        let ssh = MockSsh::new(vec![mock_base_sync(), Ok("foo.rs\nbar.rs".into())]);
         assert!(cmd_diff(&ssh, "test", DiffFormat::NameOnly, &cfg).is_ok());
     }
 
     #[test]
     fn cmd_diff_agent_not_found() {
         let cfg = test_config();
-        let ssh = MockSsh::new(vec![Err(SkulkError::SshFailed(
+        let ssh = MockSsh::new(vec![mock_base_sync(), Err(SkulkError::SshFailed(
             "fatal: ambiguous argument 'main...skulk-nope': unknown revision or path not in the working tree".into(),
         ))]);
         let result = cmd_diff(&ssh, "nope", DiffFormat::Default, &cfg);
         assert_err!(result, SkulkError::NotFound(msg) => {
             assert!(msg.contains("nope"));
         });
+    }
+
+    #[test]
+    fn cmd_diff_fetches_the_base_before_diffing_against_it() {
+        let cfg = test_config();
+        let ssh = MockSsh::new(vec![mock_base_sync(), ssh_ok()]);
+
+        cmd_diff(&ssh, "test", DiffFormat::Stat, &cfg).unwrap();
+
+        let calls = ssh.calls();
+        assert_eq!(calls.len(), 2);
+        assert!(
+            calls[0].contains("git fetch -q origin \"$B\""),
+            "{}",
+            calls[0]
+        );
+        assert!(
+            calls[1].contains(&format!("git diff --stat {MOCK_BASE_SHA}...skulk-test")),
+            "{}",
+            calls[1]
+        );
+    }
+
+    #[test]
+    fn cmd_diff_fails_when_the_base_ref_is_missing() {
+        let cfg = test_config();
+        let ssh = MockSsh::new(vec![ssh_err(
+            "origin/main does not exist in the base clone",
+        )]);
+
+        let result = cmd_diff(&ssh, "test", DiffFormat::Default, &cfg);
+
+        assert_err!(result, SkulkError::SshFailed(msg) => {
+            assert!(msg.contains("origin/main"), "{msg}");
+        });
+        assert_eq!(
+            ssh.calls().len(),
+            1,
+            "must not fall back to diffing local main"
+        );
     }
 
     #[test]
@@ -791,23 +942,6 @@ mod tests {
     }
 
     #[test]
-    fn capture_pane_command_generates_capture() {
-        let cfg = test_config();
-        let cmd = capture_pane_command("my-task", &cfg);
-        assert_eq!(
-            cmd,
-            "skulk_win=$(tmux list-windows -t skulk-my-task -F '#{window_name}' 2>/dev/null | grep -qx agent && echo skulk-my-task:agent || echo 'skulk-my-task:^') && tmux capture-pane -p -t \"$skulk_win\""
-        );
-    }
-
-    #[test]
-    fn capture_pane_command_includes_print_flag() {
-        let cfg = test_config();
-        let cmd = capture_pane_command("my-task", &cfg);
-        assert!(cmd.contains("-p"));
-    }
-
-    #[test]
     fn logs_snapshot_deep_command_generates_capture_with_scrollback() {
         let cfg = test_config();
         let cmd = logs_snapshot_deep_command("my-task", 500, &cfg);
@@ -837,19 +971,17 @@ mod tests {
         let cmd = send_command("my-task", "fix the bug", &cfg);
         assert_eq!(
             cmd,
-            "mkdir -p ~/.skulk/state && printf busy > ~/.skulk/state/skulk-my-task && \
+            "mkdir -p ~/.skulk/state && printf pending > ~/.skulk/state/skulk-my-task && \
              skulk_win=$(tmux list-windows -t skulk-my-task -F '#{window_name}' 2>/dev/null | grep -qx agent && echo skulk-my-task:agent || echo 'skulk-my-task:^') && \
              tmux send-keys -t \"$skulk_win\" 'fix the bug' && \
-             sleep 0.1 && \
+             sleep 0.200 && \
              tmux send-keys -t \"$skulk_win\" Enter"
         );
     }
 
     #[test]
     fn send_and_logs_reach_the_agent_window_while_server_window_is_active() {
-        let Some(tmux) = PrivateTmux::start(0) else {
-            return;
-        };
+        let tmux = PrivateTmux::start(0);
         tmux.sh("tmux new-session -d -s skulk-my-task -n agent cat && \
              tmux new-window -t skulk-my-task -n server cat");
         let active = tmux.sh("tmux display-message -p -t skulk-my-task '#{window_name}'");
@@ -858,7 +990,7 @@ mod tests {
 
         tmux.sh(&send_command("my-task", "MARK-SEND", &cfg));
 
-        let logs = tmux.sh_until(&capture_pane_command("my-task", &cfg), "MARK-SEND");
+        let logs = tmux.sh_until(&logs_command("my-task", None, None, &cfg), "MARK-SEND");
         assert!(logs.contains("MARK-SEND"), "logs: {logs}");
         let deep = tmux.sh(&logs_snapshot_deep_command("my-task", 50, &cfg));
         assert!(deep.contains("MARK-SEND"), "deep logs: {deep}");
@@ -1013,9 +1145,7 @@ mod tests {
 
     #[test]
     fn server_window_logs_and_restart_work_on_a_real_tmux() {
-        let Some(tmux) = PrivateTmux::start(0) else {
-            return;
-        };
+        let tmux = PrivateTmux::start(0);
         let counter = tmux.dir().join("boots");
         let counter = counter.display();
         tmux.sh(&format!(
@@ -1031,7 +1161,7 @@ mod tests {
             "BOOT-1",
         );
         assert!(first.contains("BOOT-1"), "server log: {first}");
-        let agent = tmux.sh(&capture_pane_command("my-task", &cfg));
+        let agent = tmux.sh(&logs_command("my-task", None, None, &cfg));
         assert!(!agent.contains("BOOT-1"), "agent window: {agent}");
 
         tmux.sh(&remote_respawn_for_test("my-task", "server", &cfg));
@@ -1055,16 +1185,18 @@ mod tests {
     }
 
     #[test]
-    fn send_command_marks_busy_before_typing() {
+    fn send_command_marks_pending_before_typing() {
         let cfg = test_config();
         let cmd = send_command("my-task", "fix the bug", &cfg);
-        let busy_idx = cmd.find("printf busy").expect("busy marker write missing");
+        let busy_idx = cmd
+            .find("printf pending")
+            .expect("pending marker write missing");
         let type_idx = cmd
             .find("'fix the bug'")
             .expect("prompt typing step missing");
         assert!(
             busy_idx < type_idx,
-            "busy marker must be written before send-keys: {cmd}"
+            "pending marker must be written before send-keys: {cmd}"
         );
     }
 
@@ -1146,25 +1278,67 @@ mod tests {
     }
 
     #[test]
-    fn cmd_send_succeeds_with_delivery_confirmed() {
+    fn cmd_send_succeeds_when_hook_confirms_submission() {
         let cfg = test_config();
-        let ssh = MockSsh::new(vec![
-            Ok("old pane content".into()),
-            ssh_ok(),
-            Ok("new pane content".into()),
-        ]);
-        assert!(cmd_send(&ssh, "test", "fix the bug", &cfg, Duration::ZERO).is_ok());
+        let ssh = MockSsh::new(vec![ssh_ok(), probe_frame("busy", "")]);
+
+        assert!(cmd_send(&ssh, "test", "fix the bug", &cfg, &SubmitPacing::zero()).is_ok());
+        assert_eq!(ssh.calls().len(), 2);
     }
 
     #[test]
-    fn cmd_send_succeeds_with_unconfirmed_delivery() {
+    fn cmd_send_resends_enter_when_the_first_is_swallowed() {
         let cfg = test_config();
         let ssh = MockSsh::new(vec![
-            Ok("same pane content".into()),
             ssh_ok(),
-            Ok("same pane content".into()),
+            probe_frame("pending", "> fix the bug"),
+            ssh_ok(), // second Enter
+            probe_frame("pending", "✻ Working… (esc to interrupt)"),
         ]);
-        assert!(cmd_send(&ssh, "test", "fix the bug", &cfg, Duration::ZERO).is_ok());
+
+        assert!(cmd_send(&ssh, "test", "fix the bug", &cfg, &SubmitPacing::zero()).is_ok());
+        assert!(ssh.calls()[2].ends_with("tmux send-keys -t \"$skulk_win\" Enter"));
+    }
+
+    #[test]
+    fn cmd_send_still_succeeds_when_prompt_is_not_submitted() {
+        let cfg = test_config();
+        let stuck = || probe_frame("pending", "> fix the bug");
+        let ssh = MockSsh::new(vec![
+            ssh_ok(),
+            stuck(),
+            ssh_ok(),
+            stuck(),
+            ssh_ok(),
+            stuck(),
+            ssh_ok(), // marker back to idle
+        ]);
+
+        assert!(cmd_send(&ssh, "test", "fix the bug", &cfg, &SubmitPacing::zero()).is_ok());
+        assert_eq!(ssh.calls().len(), 7);
+    }
+
+    #[test]
+    fn json_send_result_reports_delivered_or_not_submitted() {
+        let delivered = json_send_result("my-task", Submission::Submitted);
+        let stuck = json_send_result("my-task", Submission::NotSubmitted);
+
+        assert_eq!(delivered["ok"], true);
+        assert_eq!(delivered["agent"], "my-task");
+        assert_eq!(delivered["prompt"], "delivered");
+        assert_eq!(stuck["ok"], true);
+        assert_eq!(stuck["prompt"], "not_submitted");
+    }
+
+    #[test]
+    fn send_command_lets_a_large_prompt_settle_longer_before_enter() {
+        let cfg = test_config();
+        let cmd = send_command("my-task", &"x".repeat(10 * 1024), &cfg);
+        assert!(
+            cmd.contains("sleep 1.200 && "),
+            "{}",
+            &cmd[cmd.len() - 200..]
+        );
     }
 
     #[test]
@@ -1173,7 +1347,7 @@ mod tests {
         let ssh = MockSsh::new(vec![Err(SkulkError::SshFailed(
             "can't find session: skulk-gone".into(),
         ))]);
-        let result = cmd_send(&ssh, "gone", "hello", &cfg, Duration::ZERO);
+        let result = cmd_send(&ssh, "gone", "hello", &cfg, &SubmitPacing::zero());
         assert_err!(result, SkulkError::NotFound(msg) => {
             assert!(msg.contains("gone"));
         });
@@ -1185,21 +1359,10 @@ mod tests {
         let ssh = MockSsh::new(vec![Err(SkulkError::SshFailed(
             "can't find pane: skulk-missing".into(),
         ))]);
-        let result = cmd_send(&ssh, "missing", "hello", &cfg, Duration::ZERO);
+        let result = cmd_send(&ssh, "missing", "hello", &cfg, &SubmitPacing::zero());
         assert_err!(result, SkulkError::NotFound(msg) => {
             assert!(msg.contains("missing"));
         });
-    }
-
-    #[test]
-    fn cmd_send_verification_ssh_failure_does_not_false_positive() {
-        let cfg = test_config();
-        let ssh = MockSsh::new(vec![
-            Ok("old pane content".into()),
-            ssh_ok(),
-            Err(SkulkError::SshFailed("connection lost".into())),
-        ]);
-        assert!(cmd_send(&ssh, "test", "fix the bug", &cfg, Duration::ZERO).is_ok());
     }
 
     #[test]
@@ -1342,81 +1505,169 @@ mod tests {
     #[test]
     fn git_log_command_generates_git_log() {
         let cfg = test_config();
-        let cmd = git_log_command("my-task", &cfg);
+        let cmd = git_log_command("my-task", "abc1234", &cfg);
         assert_eq!(
             cmd,
-            "cd ~/test-project && git log main..skulk-my-task --oneline"
+            "cd ~/test-project && git log abc1234..skulk-my-task --oneline"
         );
     }
 
     #[test]
-    fn git_log_command_uses_default_branch() {
-        let mut cfg = test_config();
-        cfg.default_branch = "develop".to_string();
-        let cmd = git_log_command("my-task", &cfg);
-        assert!(cmd.contains("develop..skulk-my-task"));
+    fn git_log_command_logs_against_the_synced_base_sha() {
+        let cfg = test_config();
+        let cmd = git_log_command("my-task", MOCK_BASE_SHA, &cfg);
+        assert!(
+            cmd.contains(&format!(" {MOCK_BASE_SHA}..skulk-my-task ")),
+            "{cmd}"
+        );
     }
 
     #[test]
     fn git_log_command_uses_session_prefix() {
         let cfg = test_config();
-        let cmd = git_log_command("feat", &cfg);
+        let cmd = git_log_command("feat", "abc1234", &cfg);
         assert!(cmd.contains(&format!("{}feat", cfg.session_prefix)));
     }
 
     #[test]
     fn git_log_command_uses_base_path() {
         let cfg = test_config();
-        let cmd = git_log_command("feat", &cfg);
+        let cmd = git_log_command("feat", "abc1234", &cfg);
         assert!(cmd.starts_with(&format!("cd {}", cfg.base_path)));
     }
 
     #[test]
     fn git_log_command_uses_two_dot_range() {
         let cfg = test_config();
-        let cmd = git_log_command("feat", &cfg);
-        assert!(cmd.contains("main..skulk-feat"));
-        assert!(!cmd.contains("main...skulk-feat"));
+        let cmd = git_log_command("feat", "abc1234", &cfg);
+        assert!(cmd.contains("abc1234..skulk-feat"));
+        assert!(!cmd.contains("abc1234...skulk-feat"));
     }
 
     #[test]
     fn git_log_command_includes_oneline_flag() {
         let cfg = test_config();
-        let cmd = git_log_command("feat", &cfg);
+        let cmd = git_log_command("feat", "abc1234", &cfg);
         assert!(cmd.contains("--oneline"));
+    }
+
+    #[test]
+    fn git_log_json_command_limits_and_uses_nul_separated_format() {
+        let cfg = test_config();
+        let cmd = git_log_json_command("feat", "abc1234", 5, &cfg);
+        assert!(
+            cmd.starts_with("cd \"$HOME\"/'test-project' && git log 'abc1234..skulk-feat' -n 5 -z"),
+            "{cmd}"
+        );
+        assert!(cmd.contains("--format='%H%x1f%h%x1f%aI%x1f%cI%x1f%an%x1f%s'"));
+    }
+
+    #[test]
+    fn git_log_json_command_quotes_base_path() {
+        let mut cfg = test_config();
+        cfg.base_path = "/srv/my proj's".into();
+        let cmd = git_log_json_command("feat", "abc1234", 1, &cfg);
+        assert!(cmd.starts_with("cd '/srv/my proj'\\''s' && git log 'abc1234..skulk-feat'"));
+    }
+
+    #[test]
+    fn json_git_log_result_parses_records_in_order() {
+        let out = "aaa\u{1f}a\u{1f}2026-01-01T00:00:00+00:00\u{1f}2026-01-02T00:00:00+00:00\u{1f}Ann\u{1f}say \"hi\" é\0\
+                   bbb\u{1f}b\u{1f}2025-01-01T00:00:00+00:00\u{1f}2025-01-01T00:00:00+00:00\u{1f}Bob\u{1f}first\0";
+        let v = json_git_log_result("feat", &mock_base(), out).expect("parses");
+        assert_eq!(v["v"], 1);
+        assert_eq!(v["agent"], "feat");
+        assert_eq!(v["base"], "origin/main");
+        assert_eq!(v["base_sha"], MOCK_BASE_SHA);
+        assert_eq!(v["commits"][0]["subject"], "say \"hi\" é");
+        assert_eq!(v["commits"][0]["author"], "Ann");
+        assert_eq!(v["commits"][0]["authored_at"], "2026-01-01T00:00:00+00:00");
+        assert_eq!(v["commits"][0]["committed_at"], "2026-01-02T00:00:00+00:00");
+        assert_eq!(v["commits"][1]["short"], "b");
+        assert_eq!(v["commits"].as_array().map(Vec::len), Some(2));
+    }
+
+    #[test]
+    fn json_git_log_result_keeps_subject_containing_the_separator() {
+        let out = "aaa\u{1f}a\u{1f}t1\u{1f}t2\u{1f}Ann\u{1f}one\u{1f}two\u{1f}\u{1f}three\0";
+        let v = json_git_log_result("feat", &mock_base(), out).expect("parses");
+        assert_eq!(v["commits"][0]["subject"], "one\u{1f}two\u{1f}\u{1f}three");
+        assert_eq!(v["commits"][0]["author"], "Ann");
+    }
+
+    #[test]
+    fn json_git_log_result_accepts_an_empty_subject() {
+        let out = "aaa\u{1f}a\u{1f}t1\u{1f}t2\u{1f}Ann\u{1f}\0";
+        let v = json_git_log_result("feat", &mock_base(), out).expect("parses");
+        assert_eq!(v["commits"][0]["subject"], "");
+        assert_eq!(v["commits"][0]["author"], "Ann");
+    }
+
+    #[test]
+    fn json_git_log_result_is_empty_for_no_output() {
+        let v = json_git_log_result("feat", &mock_base(), "").expect("parses");
+        assert_eq!(v["commits"], serde_json::json!([]));
+    }
+
+    #[test]
+    fn json_git_log_result_rejects_record_with_too_few_fields() {
+        assert!(json_git_log_result("feat", &mock_base(), "only\u{1f}two\0").is_err());
     }
 
     #[test]
     fn cmd_git_log_succeeds_and_prints_output() {
         let cfg = test_config();
-        let ssh = MockSsh::new(vec![Ok("abc1234 first commit\ndef5678 second".into())]);
-        assert!(cmd_git_log(&ssh, "test", &cfg).is_ok());
+        let ssh = MockSsh::new(vec![
+            mock_base_sync(),
+            Ok("abc1234 first commit\ndef5678 second".into()),
+        ]);
+        assert!(cmd_git_log(&ssh, "test", 200, &cfg).is_ok());
     }
 
     #[test]
     fn cmd_git_log_returns_empty_output_when_no_commits() {
         let cfg = test_config();
-        let ssh = MockSsh::new(vec![ssh_ok()]);
-        assert!(cmd_git_log(&ssh, "test", &cfg).is_ok());
+        let ssh = MockSsh::new(vec![mock_base_sync(), ssh_ok()]);
+        assert!(cmd_git_log(&ssh, "test", 200, &cfg).is_ok());
     }
 
     #[test]
     fn cmd_git_log_agent_not_found() {
         let cfg = test_config();
-        let ssh = MockSsh::new(vec![Err(SkulkError::SshFailed(
+        let ssh = MockSsh::new(vec![mock_base_sync(), Err(SkulkError::SshFailed(
             "fatal: ambiguous argument 'main..skulk-nope': unknown revision or path not in the working tree".into(),
         ))]);
-        let result = cmd_git_log(&ssh, "nope", &cfg);
+        let result = cmd_git_log(&ssh, "nope", 200, &cfg);
         assert_err!(result, SkulkError::NotFound(msg) => {
             assert!(msg.contains("nope"));
         });
     }
 
     #[test]
+    fn cmd_git_log_fetches_the_base_before_logging_against_it() {
+        let cfg = test_config_json();
+        let ssh = MockSsh::new(vec![mock_base_sync(), ssh_ok()]);
+
+        cmd_git_log(&ssh, "test", 200, &cfg).unwrap();
+
+        let calls = ssh.calls();
+        assert!(
+            calls[0].contains("git fetch -q origin \"$B\""),
+            "{}",
+            calls[0]
+        );
+        assert!(
+            calls[1].contains(&format!("'{MOCK_BASE_SHA}..skulk-test'")),
+            "{}",
+            calls[1]
+        );
+    }
+
+    #[test]
     fn cmd_git_log_rejects_invalid_name() {
         let cfg = test_config();
         let ssh = MockSsh::new(vec![]);
-        let result = cmd_git_log(&ssh, "../bad", &cfg);
+        let result = cmd_git_log(&ssh, "../bad", 200, &cfg);
         assert!(matches!(result, Err(SkulkError::Validation(_))));
     }
 
@@ -1491,13 +1742,6 @@ mod tests {
         })
     }
 
-    fn json_diff_result(name: &str, diff: &str) -> serde_json::Value {
-        serde_json::json!({
-            "agent": name,
-            "diff": diff,
-        })
-    }
-
     // ── logs JSON mode ──────────────────────────────────────────────────────
 
     #[test]
@@ -1525,16 +1769,42 @@ mod tests {
     #[test]
     fn diff_json_mode_emits_agent_and_diff_string() {
         let raw = "diff --git a/foo b/foo\n+added line\n-removed line";
-        let result = json_diff_result("my-agent", raw);
+        let result = json_diff_result("my-agent", raw, &mock_base());
         assert_eq!(result["agent"], "my-agent");
         assert_eq!(result["diff"], raw);
+    }
+
+    #[test]
+    fn diff_json_reports_base_ref_sha_update_and_warnings() {
+        let sync = BaseSync {
+            updated: Some(("aaa".into(), MOCK_BASE_SHA.into())),
+            warnings: vec![BaseWarning {
+                kind: WarningKind::Fetch,
+                message: "fetching origin/main failed".into(),
+            }],
+            ..mock_base()
+        };
+
+        let result = json_diff_result("my-agent", "", &sync);
+
+        assert_eq!(result["base"], "origin/main");
+        assert_eq!(result["base_sha"], MOCK_BASE_SHA);
+        assert_eq!(result["base_updated"]["from"], "aaa");
+        assert_eq!(result["base_updated"]["to"], MOCK_BASE_SHA);
+        assert_eq!(
+            result["warnings"],
+            serde_json::json!(["fetching origin/main failed"])
+        );
     }
 
     #[test]
     fn diff_human_mode_returns_raw_output() {
         let mut cfg = test_config();
         cfg.output_format = OutputFormat::Human;
-        let ssh = MockSsh::new(vec![Ok("diff --git a/foo b/foo\n+hello".into())]);
+        let ssh = MockSsh::new(vec![
+            mock_base_sync(),
+            Ok("diff --git a/foo b/foo\n+hello".into()),
+        ]);
         assert!(cmd_diff(&ssh, "test", DiffFormat::Default, &cfg).is_ok());
     }
 

@@ -114,6 +114,12 @@ skulk put <name> <file> [<dest>]
 skulk get <name> <path> [<dest>]
 skulk get <name> tmp/review-media --list
 
+# Run a one-off command in the agent's worktree with its session environment
+# (.env and .claude/settings.local.json env). Arguments after -- are passed
+# verbatim. Exits with the command's code; --json returns exit_code, stdout
+# and stderr (1 MiB each). --timeout kills it and reports exit code 124.
+skulk exec <name> --timeout 300 -- bin/rails db:migrate
+
 # Attach to the live tmux session (interactive terminal)
 skulk connect <name>
 # Detach with Ctrl+B then D
@@ -125,7 +131,7 @@ skulk disconnect <name>
 ### 4. Review Agent Work
 
 ```bash
-# See what changed (full diff against default branch)
+# See what changed (full diff against a freshly fetched origin/<default_branch>)
 skulk diff <name>
 
 # Summary of files changed
@@ -373,6 +379,12 @@ skulk archive <name>           # stop the agent
   due to an upstream bug. Only use it for interactive mobile/web sessions.
 - `skulk send` delivers text via tmux — shell metacharacters in prompts are
   safe but long prompts may be truncated. Use `--from` for large prompts.
+- `new`, `replay` and `send` confirm the harness submitted the prompt and
+  press Enter again if needed. If it still sits unsent in the input box, they
+  say "not submitted" (`prompt: "not_submitted"` with `--json`) and the agent
+  is idle. Check with `skulk logs <name>`, then `skulk connect <name>` and
+  press Enter. Don't re-send the same prompt on top of it: `send` appends to
+  the text already in the box.
 - Each agent works in its own git worktree. There are no merge conflicts
   between agents during work. Conflicts only arise at merge time.
 - `skulk ship` generates PR descriptions using `claude -p` on the remote.

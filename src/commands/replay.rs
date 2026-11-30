@@ -7,6 +7,7 @@ use crate::config::Config;
 use crate::error::SkulkError;
 use crate::inventory::fetch_inventory;
 use crate::ssh::Ssh;
+use crate::submit::SubmitPacing;
 use crate::util::validate_name;
 
 /// Build the SSH command that reads an agent's persisted prompt.
@@ -122,6 +123,7 @@ pub(crate) fn cmd_replay(
     opts: &ReplayOptions,
     cfg: &Config,
     local_env_file: Option<&Path>,
+    pacing: &SubmitPacing,
 ) -> Result<(), SkulkError> {
     let ReplayOptions {
         name: source_name,
@@ -173,6 +175,7 @@ pub(crate) fn cmd_replay(
         claude_args,
         cfg,
         local_env_file,
+        pacing,
     )
 }
 
@@ -180,8 +183,8 @@ pub(crate) fn cmd_replay(
 mod tests {
     use super::*;
     use crate::testutil::{
-        MockSsh, assert_err, mock_empty_inventory, mock_inventory, mock_inventory_single_agent,
-        ssh_ok, test_config,
+        MockSsh, assert_err, mock_base_sync, mock_empty_inventory, mock_inventory,
+        mock_inventory_single_agent, ssh_ok, test_config,
     };
 
     // ── agent_read_prompt_command ────────────────────────────────────────
@@ -348,10 +351,12 @@ mod tests {
             Ok(mock_inventory_single_agent("skulk-task")), // inv for name derivation
             Ok("exists".into()),                           // base clone check
             Ok(mock_inventory_single_agent("skulk-task")), // inv inside create
+            mock_base_sync(),                              // fetch origin/main
             ssh_ok(),                                      // worktree
             ssh_ok(),                                      // tmux create
             ssh_ok(),                                      // persist prompt
             ssh_ok(),                                      // send prompt
+            crate::submit::probe_frame("busy", ""),        // prompt submitted
         ]);
         let result = cmd_replay(
             &ssh,
@@ -361,6 +366,7 @@ mod tests {
             },
             &cfg,
             None,
+            &SubmitPacing::zero(),
         );
         assert!(result.is_ok(), "replay should succeed: {result:?}");
         // Second-to-last call is the persist; last is send.
@@ -381,10 +387,12 @@ mod tests {
             Ok(mock_inventory_single_agent("skulk-task")),
             Ok("exists".into()),
             Ok(mock_inventory_single_agent("skulk-task")),
+            mock_base_sync(), // fetch origin/main
             ssh_ok(),
             ssh_ok(),
             ssh_ok(),
             ssh_ok(),
+            crate::submit::probe_frame("busy", ""), // prompt submitted
         ]);
         assert!(
             cmd_replay(
@@ -395,12 +403,13 @@ mod tests {
                     ..Default::default()
                 },
                 &cfg,
-                None
+                None,
+                &SubmitPacing::zero(),
             )
             .is_ok()
         );
-        // The tmux-create call lives at index 5 (read, inv, base, inv, worktree, tmux).
-        let tmux_call = &ssh.calls()[5];
+        // The tmux-create call lives at index 6 (read, inv, base clone, inv, fetch, worktree, tmux).
+        let tmux_call = &ssh.calls()[6];
         assert!(
             tmux_call.contains("--model sonnet"),
             "replay should thread --model through: {tmux_call}"
@@ -415,10 +424,12 @@ mod tests {
             Ok(mock_inventory_single_agent("skulk-task")),
             Ok("exists".into()),
             Ok(mock_inventory_single_agent("skulk-task")),
+            mock_base_sync(), // fetch origin/main
             ssh_ok(),
             ssh_ok(),
             ssh_ok(),
             ssh_ok(),
+            crate::submit::probe_frame("busy", ""), // prompt submitted
         ]);
         assert!(
             cmd_replay(
@@ -429,7 +440,8 @@ mod tests {
                     ..Default::default()
                 },
                 &cfg,
-                None
+                None,
+                &SubmitPacing::zero(),
             )
             .is_ok()
         );
@@ -454,6 +466,7 @@ mod tests {
             },
             &cfg,
             None,
+            &SubmitPacing::zero(),
         );
         assert_err!(result, SkulkError::Validation(_) => {});
         assert!(
@@ -476,6 +489,7 @@ mod tests {
             },
             &cfg,
             None,
+            &SubmitPacing::zero(),
         );
         assert_err!(result, SkulkError::Validation(_) => {});
         assert!(ssh.calls().is_empty(), "no SSH expected: {:?}", ssh.calls());
@@ -493,6 +507,7 @@ mod tests {
             },
             &cfg,
             None,
+            &SubmitPacing::zero(),
         );
         assert_err!(result, SkulkError::NotFound(msg) => {
             assert!(msg.contains("task"));
@@ -522,6 +537,7 @@ mod tests {
             },
             &cfg,
             None,
+            &SubmitPacing::zero(),
         );
         assert_err!(result, SkulkError::Validation(msg) => {
             assert!(msg.contains("retry"));
@@ -556,10 +572,12 @@ mod tests {
                 ],
                 &["skulk-task", "skulk-task-2", "skulk-task-3"],
             )),
+            mock_base_sync(), // fetch origin/main
             ssh_ok(),
             ssh_ok(),
             ssh_ok(),
             ssh_ok(),
+            crate::submit::probe_frame("busy", ""), // prompt submitted
         ]);
         assert!(
             cmd_replay(
@@ -569,7 +587,8 @@ mod tests {
                     ..Default::default()
                 },
                 &cfg,
-                None
+                None,
+                &SubmitPacing::zero(),
             )
             .is_ok()
         );
@@ -600,6 +619,7 @@ mod tests {
             },
             &cfg,
             None,
+            &SubmitPacing::zero(),
         );
         assert_err!(result, SkulkError::Diagnostic { .. } => {});
     }
@@ -613,10 +633,12 @@ mod tests {
             Ok(mock_inventory_single_agent("skulk-task-2")),
             Ok("exists".into()),
             Ok(mock_inventory_single_agent("skulk-task-2")),
+            mock_base_sync(), // fetch origin/main
             ssh_ok(),
             ssh_ok(),
             ssh_ok(),
             ssh_ok(),
+            crate::submit::probe_frame("busy", ""), // prompt submitted
         ]);
         assert!(
             cmd_replay(
@@ -626,7 +648,8 @@ mod tests {
                     ..Default::default()
                 },
                 &cfg,
-                None
+                None,
+                &SubmitPacing::zero(),
             )
             .is_ok()
         );
@@ -652,10 +675,12 @@ mod tests {
             Ok(mock_empty_inventory()),
             Ok("exists".into()),
             Ok(mock_empty_inventory()),
+            mock_base_sync(), // fetch origin/main
             ssh_ok(),
             ssh_ok(),
             ssh_ok(),
             ssh_ok(),
+            crate::submit::probe_frame("busy", ""), // prompt submitted
         ]);
         assert!(
             cmd_replay(
@@ -667,11 +692,12 @@ mod tests {
                     ..Default::default()
                 },
                 &cfg,
-                None
+                None,
+                &SubmitPacing::zero(),
             )
             .is_ok()
         );
-        let tmux_call = &ssh.calls()[5];
+        let tmux_call = &ssh.calls()[6];
         assert!(
             tmux_call.contains("--remote-control"),
             "remote_control should flow through: {tmux_call}"

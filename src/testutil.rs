@@ -10,7 +10,7 @@ use crate::commands::local_ops::LocalOps;
 use crate::config::{Config, OutputFormat};
 use crate::error::SkulkError;
 use crate::inventory::AgentInventory;
-use crate::ssh::{LineStream, Ssh, StreamRecv};
+use crate::ssh::{LineStream, Ssh, StdoutMode, StreamRecv};
 
 /// Matches a `Result<_, SkulkError>` against an expected error variant.
 ///
@@ -59,6 +59,26 @@ pub(crate) fn ssh_err(msg: &str) -> Result<String, SkulkError> {
     Err(SkulkError::SshFailed(msg.to_string()))
 }
 
+/// Sha that [`mock_base_sync`] reports for `origin/main`.
+pub(crate) const MOCK_BASE_SHA: &str = "0123456789abcdef0123456789abcdef01234567";
+
+/// Mock output of a base sync that found `origin/main` and changed nothing.
+// Returns `Result` so it can sit in a `MockSsh::new(vec![...])` response list.
+#[allow(clippy::unnecessary_wraps)]
+pub(crate) fn mock_base_sync() -> Result<String, SkulkError> {
+    Ok(format!("base\t{MOCK_BASE_SHA}\n"))
+}
+
+/// The parsed form of [`mock_base_sync`].
+pub(crate) fn mock_base() -> crate::base::BaseSync {
+    crate::base::BaseSync {
+        base: "origin/main".into(),
+        sha: MOCK_BASE_SHA.into(),
+        updated: None,
+        warnings: vec![],
+    }
+}
+
 /// Builds a `Config` with known values for testing.
 pub(crate) fn test_config() -> Config {
     test_config_with_format(OutputFormat::Human)
@@ -76,6 +96,7 @@ pub(crate) fn test_config_with_format(output_format: OutputFormat) -> Config {
         init_script: None,
         auto_approve_permissions: false,
         url_file: None,
+        mcp_config_path: None,
         output_format,
         root_dir: None,
     }
@@ -94,7 +115,17 @@ pub(crate) struct MockSsh {
     pub upload_responses: RefCell<VecDeque<Result<(), SkulkError>>>,
     pub download_responses: RefCell<VecDeque<Result<(), SkulkError>>>,
     pub stream_responses: RefCell<VecDeque<Result<Vec<StreamRecv>, SkulkError>>>,
+    pub input_responses: RefCell<VecDeque<Result<InputRun, SkulkError>>>,
+    inputs: RefCell<Vec<Vec<u8>>>,
     calls: RefCell<Vec<String>>,
+}
+
+/// A scripted result of [`Ssh::run_with_input`]: exit code, stdout, and the
+/// stderr lines replayed through `on_stderr`.
+pub(crate) struct InputRun {
+    pub code: Option<i32>,
+    pub stdout: Vec<u8>,
+    pub stderr: Vec<Vec<u8>>,
 }
 
 /// A [`LineStream`] that replays a fixed script, then reports `Closed`.
@@ -115,6 +146,8 @@ impl MockSsh {
             upload_responses: RefCell::new(VecDeque::new()),
             download_responses: RefCell::new(VecDeque::new()),
             stream_responses: RefCell::new(VecDeque::new()),
+            input_responses: RefCell::new(VecDeque::new()),
+            inputs: RefCell::new(Vec::new()),
             calls: RefCell::new(Vec::new()),
         }
     }
@@ -141,6 +174,17 @@ impl MockSsh {
     ) -> Self {
         self.stream_responses = RefCell::new(responses.into());
         self
+    }
+
+    /// Queue responses for `run_with_input` calls.
+    pub fn with_input_responses(mut self, responses: Vec<Result<InputRun, SkulkError>>) -> Self {
+        self.input_responses = RefCell::new(responses.into());
+        self
+    }
+
+    /// The stdin payloads passed to `run_with_input`, in call order.
+    pub fn inputs(&self) -> Vec<Vec<u8>> {
+        self.inputs.borrow().clone()
     }
 
     /// Returns the commands passed to `run`, `interactive`, `upload_file`, and
@@ -194,6 +238,26 @@ impl Ssh for MockSsh {
             .pop_front()
             .expect("MockSsh: unexpected stream call")?;
         Ok(Box::new(ScriptedStream(script.into())))
+    }
+
+    fn run_with_input(
+        &self,
+        cmd: &str,
+        input: &[u8],
+        _stdout: StdoutMode,
+        on_stderr: &mut dyn FnMut(&[u8]),
+    ) -> Result<(Option<i32>, Vec<u8>), SkulkError> {
+        self.calls.borrow_mut().push(cmd.to_string());
+        self.inputs.borrow_mut().push(input.to_vec());
+        let run = self
+            .input_responses
+            .borrow_mut()
+            .pop_front()
+            .expect("MockSsh: unexpected run_with_input call")?;
+        for line in &run.stderr {
+            on_stderr(line);
+        }
+        Ok((run.code, run.stdout))
     }
 }
 
@@ -363,6 +427,14 @@ pub(crate) fn mock_status_output(
 /// when the file is missing).
 pub(crate) fn mock_url_section(contents: &str) -> String {
     format!("__URL_START__\n{contents}\n__URL_END__\n")
+}
+
+/// Helper: build the `__STATE_MTIME_START__` / `__STATE_MTIME_END__`
+/// section that `status_command` appends: the idle marker's epoch mtime, or
+/// nothing when the marker is missing.
+pub(crate) fn mock_state_mtime_section(mtime: Option<i64>) -> String {
+    let mtime = mtime.map_or(String::new(), |m| m.to_string());
+    format!("__STATE_MTIME_START__\n{mtime}\n__STATE_MTIME_END__\n")
 }
 
 /// Helper: build the `__URLS_START__` / `__URLS_END__` section that
@@ -547,17 +619,17 @@ pub(crate) struct PrivateTmux {
 
 impl PrivateTmux {
     /// Start a private server whose new windows are numbered from
-    /// `base_index`. Returns `None` (the caller skips) when tmux is not
-    /// installed.
-    pub(crate) fn start(base_index: u32) -> Option<Self> {
+    /// `base_index`. Fails the test when tmux is not installed: a real-tmux
+    /// test that skipped itself would pass without checking anything.
+    pub(crate) fn start(base_index: u32) -> Self {
         let installed = std::process::Command::new("tmux")
             .arg("-V")
             .output()
             .is_ok_and(|o| o.status.success());
-        if !installed {
-            eprintln!("skipping: tmux is not installed");
-            return None;
-        }
+        assert!(
+            installed,
+            "tmux is required for this test; install it to run the suite"
+        );
         // Kept short: tmux socket paths are limited to about 100 bytes.
         let dir = PathBuf::from(format!(
             "/tmp/skulk-tmux-{}-{}",
@@ -575,7 +647,7 @@ impl PrivateTmux {
             "tmux -f /dev/null new-session -d -s keeper cat && \
              tmux set-option -g base-index {base_index}"
         ));
-        Some(tmux)
+        tmux
     }
 
     /// Run `script` with `sh -c` against this server and return stdout.
@@ -637,9 +709,7 @@ mod tests {
         // `cargo test` usually runs inside an agent's tmux session, where
         // `$TMUX` names the shared server every agent runs in; tmux prefers
         // that socket over `TMUX_TMPDIR`, so `command` must drop it.
-        let Some(tmux) = PrivateTmux::start(0) else {
-            return;
-        };
+        let tmux = PrivateTmux::start(0);
         let socket = tmux.sh("tmux display-message -p -t keeper '#{socket_path}'");
         assert!(
             Path::new(socket.trim()).starts_with(tmux.dir()),

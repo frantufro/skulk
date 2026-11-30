@@ -1,5 +1,6 @@
 mod agent;
 mod agent_ref;
+mod base;
 mod commands;
 mod config;
 mod display;
@@ -8,6 +9,7 @@ mod inventory;
 mod io;
 mod remote;
 mod ssh;
+mod submit;
 mod timings;
 mod util;
 
@@ -20,7 +22,7 @@ use clap::{Parser, Subcommand};
 
 use commands::local_ops::LocalOps;
 use commands::{
-    completions, destroy, doctor, download, events, gc, get, interact, list, new, pull, put,
+    completions, destroy, doctor, download, events, exec, gc, get, interact, list, new, pull, put,
     replay, restart, ship, status, update, upload, wait,
 };
 use config::Config;
@@ -178,7 +180,7 @@ pub(crate) enum Commands {
 
     /// Show git diff between the default branch and an agent's branch
     ///
-    /// Runs `git diff <default_branch>...<session_prefix><name>` on the remote.
+    /// Runs `git diff origin/<default_branch>...<session_prefix><name>` on the remote.
     /// Useful for reviewing an agent's changes without attaching.
     Diff {
         /// Agent name
@@ -235,10 +237,32 @@ pub(crate) enum Commands {
         window: String,
     },
 
+    /// Run a one-off command in an agent's worktree
+    ///
+    /// Runs `<cmd> [args…]` in the agent's worktree with the environment its
+    /// session gets: `SKULK_*`, the worktree's `.env`, and the `env` of
+    /// `.claude/settings.local.json`. Each argument reaches the command as
+    /// typed, with no shell interpretation. The agent does not need to be
+    /// running. Output streams and skulk exits with the command's exit code;
+    /// with `--json`, stdout and stderr (1 MiB each at most) and the exit code
+    /// are returned in one object, and a failing command is not a skulk error.
+    Exec {
+        /// Agent name
+        name: String,
+        /// Kill the command (and its children) after this many seconds and
+        /// report exit code 124
+        #[arg(long, value_name = "SECS")]
+        timeout: Option<u64>,
+        /// The command and its arguments, after `--`
+        #[arg(last = true, required = true, value_name = "CMD")]
+        command: Vec<String>,
+    },
+
     /// Send a prompt to a running agent
     ///
-    /// Delivers the prompt text to the agent's Claude Code instance
-    /// and verifies delivery via pane content comparison. Pass the prompt
+    /// Delivers the prompt text to the agent's Claude Code instance and
+    /// confirms it was submitted, pressing Enter again if it sits in the
+    /// input box. Pass the prompt
     /// positionally, or use `--from <file>` to load contents from a local
     /// text file (useful for multi-line follow-ups or code snippets).
     Send {
@@ -340,11 +364,17 @@ pub(crate) enum Commands {
 
     /// Show `git log` of commits on an agent's branch not in the default branch
     ///
-    /// Runs `git log <default_branch>..<session_prefix><name> --oneline` on the remote.
+    /// Runs `git log origin/<default_branch>..<session_prefix><name> --oneline` on the remote.
     /// Named `git-log` (not `log`) to avoid collision with `logs`, which shows tmux output.
+    ///
+    /// With --json, prints each commit's sha, subject, author and timestamps,
+    /// newest first. The text output is always `--oneline`.
     GitLog {
         /// Agent name
         name: String,
+        /// Maximum number of commits in the --json output (text output is not limited)
+        #[arg(long, default_value_t = 200)]
+        limit: u32,
     },
 
     /// Push an agent's branch and open a PR with a Claude-authored description
@@ -530,6 +560,7 @@ impl Commands {
             Commands::Disconnect { .. } => "disconnect",
             Commands::Logs { .. } => "logs",
             Commands::RestartWindow { .. } => "restart-window",
+            Commands::Exec { .. } => "exec",
             Commands::Send { .. } => "send",
             Commands::Push { .. } => "push",
             Commands::Archive { .. } => "archive",
@@ -594,7 +625,7 @@ pub(crate) fn run(
                 model: model.as_deref(),
                 claude_args: claude_args.as_deref(),
             };
-            new::cmd_new(ssh, &opts, cfg, env_file.as_deref())
+            new::cmd_new(ssh, &opts, cfg, env_file.as_deref(), &timings.submit)
         }
         Commands::Destroy { name, force } => destroy::cmd_destroy(ssh, &name, force, cfg, confirm),
         Commands::DestroyAll { force } => destroy::cmd_destroy_all(ssh, force, cfg, confirm),
@@ -620,9 +651,22 @@ pub(crate) fn run(
         Commands::RestartWindow { name, window } => {
             interact::cmd_restart_window(ssh, &name, &window, cfg)
         }
+        Commands::Exec {
+            name,
+            timeout,
+            command,
+        } => exec::cmd_exec(
+            ssh,
+            &exec::ExecRequest {
+                name: &name,
+                argv: &command,
+                timeout_secs: timeout,
+            },
+            cfg,
+        ),
         Commands::Send { name, prompt, from } => {
             interact::resolve_send_prompt(prompt, from.as_deref())
-                .and_then(|p| interact::cmd_send(ssh, &name, &p, cfg, timings.send_verify_delay))
+                .and_then(|p| interact::cmd_send(ssh, &name, &p, cfg, &timings.submit))
         }
         Commands::Push { name } => interact::cmd_push(ssh, &name, cfg),
         Commands::Archive { name, reason } => {
@@ -656,9 +700,9 @@ pub(crate) fn run(
                 model: model.as_deref(),
                 claude_args: claude_args.as_deref(),
             };
-            replay::cmd_replay(ssh, &opts, cfg, env_file.as_deref())
+            replay::cmd_replay(ssh, &opts, cfg, env_file.as_deref(), &timings.submit)
         }
-        Commands::GitLog { name } => interact::cmd_git_log(ssh, &name, cfg),
+        Commands::GitLog { name, limit } => interact::cmd_git_log(ssh, &name, limit, cfg),
         Commands::Ship { name } => ship::cmd_ship(ssh, &name, cfg),
         Commands::Status { name } => status::cmd_status(ssh, &name, cfg),
         Commands::Transcript { name, output } => {
@@ -705,8 +749,8 @@ pub(crate) fn run(
 mod tests {
     use super::*;
     use crate::testutil::{
-        MockLocalOps, MockSsh, mock_empty_inventory, mock_inventory, mock_inventory_single_agent,
-        mock_list_output, mock_status_output, ssh_ok, test_config,
+        MockLocalOps, MockSsh, mock_base_sync, mock_empty_inventory, mock_inventory,
+        mock_inventory_single_agent, mock_list_output, mock_status_output, ssh_ok, test_config,
     };
 
     fn confirm_yes(_: &str) -> bool {
@@ -808,7 +852,7 @@ mod tests {
     #[test]
     fn run_dispatches_pull() {
         let cfg = test_config();
-        let ssh = MockSsh::new(vec![Ok("exists".into()), Ok("Already up to date.".into())]);
+        let ssh = MockSsh::new(vec![Ok("exists".into()), mock_base_sync()]);
         let cli = Cli {
             no_color: true,
             json: false,
@@ -825,9 +869,10 @@ mod tests {
         let ssh = MockSsh::new(vec![
             Ok("exists".into()),
             Ok(mock_empty_inventory()),
-            ssh_ok(), // worktree
-            ssh_ok(), // tmux create
-            ssh_ok(), // clear stale stored prompt (no prompt provided)
+            mock_base_sync(), // fetch origin/main
+            ssh_ok(),         // worktree
+            ssh_ok(),         // tmux create
+            ssh_ok(),         // clear stale stored prompt (no prompt provided)
         ]);
         let cli = Cli {
             no_color: true,
@@ -916,7 +961,7 @@ mod tests {
     #[test]
     fn run_dispatches_diff() {
         let cfg = test_config();
-        let ssh = MockSsh::new(vec![Ok("diff output".into())]);
+        let ssh = MockSsh::new(vec![mock_base_sync(), Ok("diff output".into())]);
         let cli = Cli {
             no_color: true,
             json: false,
@@ -934,7 +979,7 @@ mod tests {
     #[test]
     fn run_dispatches_diff_stat() {
         let cfg = test_config();
-        let ssh = MockSsh::new(vec![Ok(" foo.rs | 2 +-".into())]);
+        let ssh = MockSsh::new(vec![mock_base_sync(), Ok(" foo.rs | 2 +-".into())]);
         let cli = Cli {
             no_color: true,
             json: false,
@@ -952,7 +997,7 @@ mod tests {
     #[test]
     fn run_dispatches_diff_name_only() {
         let cfg = test_config();
-        let ssh = MockSsh::new(vec![Ok("foo.rs".into())]);
+        let ssh = MockSsh::new(vec![mock_base_sync(), Ok("foo.rs".into())]);
         let cli = Cli {
             no_color: true,
             json: false,
@@ -1044,10 +1089,12 @@ mod tests {
             Ok(r#"{"title":"T","body":"B","comments":[]}"#.into()),
             Ok("exists".into()),
             Ok(mock_empty_inventory()),
-            ssh_ok(), // worktree
-            ssh_ok(), // tmux create
-            ssh_ok(), // persist prompt
-            ssh_ok(), // send prompt
+            mock_base_sync(),                       // fetch origin/main
+            ssh_ok(),                               // worktree
+            ssh_ok(),                               // tmux create
+            ssh_ok(),                               // persist prompt
+            ssh_ok(),                               // send prompt
+            crate::submit::probe_frame("busy", ""), // prompt submitted
         ]);
         let cli = Cli {
             no_color: true,
@@ -1077,10 +1124,12 @@ mod tests {
         let ssh = MockSsh::new(vec![
             Ok("exists".into()),
             Ok(mock_empty_inventory()),
-            ssh_ok(), // worktree
-            ssh_ok(), // tmux create
-            ssh_ok(), // persist prompt
-            ssh_ok(), // send prompt
+            mock_base_sync(),                       // fetch origin/main
+            ssh_ok(),                               // worktree
+            ssh_ok(),                               // tmux create
+            ssh_ok(),                               // persist prompt
+            ssh_ok(),                               // send prompt
+            crate::submit::probe_frame("busy", ""), // prompt submitted
         ]);
         let cli = Cli {
             no_color: true,
@@ -1196,7 +1245,7 @@ mod tests {
     #[test]
     fn run_dispatches_send() {
         let cfg = test_config();
-        let ssh = MockSsh::new(vec![Ok("old pane".into()), ssh_ok(), Ok("new pane".into())]);
+        let ssh = MockSsh::new(vec![ssh_ok(), crate::submit::probe_frame("busy", "")]);
         let cli = Cli {
             no_color: true,
             json: false,
@@ -1253,7 +1302,7 @@ mod tests {
         let mut f = std::fs::File::create(&tmp).unwrap();
         writeln!(f, "Take another look at PR #42.").unwrap();
 
-        let ssh = MockSsh::new(vec![Ok("old pane".into()), ssh_ok(), Ok("new pane".into())]);
+        let ssh = MockSsh::new(vec![ssh_ok(), crate::submit::probe_frame("busy", "")]);
         let cli = Cli {
             no_color: true,
             json: false,
@@ -1394,10 +1443,12 @@ mod tests {
             Ok(mock_inventory_single_agent("skulk-task")), // inv for name derivation
             Ok("exists".into()),                           // base clone check
             Ok(mock_inventory_single_agent("skulk-task")), // inv inside create
+            mock_base_sync(),                              // fetch origin/main
             ssh_ok(),                                      // worktree
             ssh_ok(),                                      // tmux create
             ssh_ok(),                                      // persist prompt
             ssh_ok(),                                      // send prompt
+            crate::submit::probe_frame("busy", ""),        // prompt submitted
         ]);
         let cli = Cli {
             no_color: true,
@@ -1464,7 +1515,7 @@ mod tests {
     #[test]
     fn run_dispatches_git_log() {
         let cfg = test_config();
-        let ssh = MockSsh::new(vec![Ok("abc1234 first commit".into())]);
+        let ssh = MockSsh::new(vec![mock_base_sync(), Ok("abc1234 first commit".into())]);
         let cli = Cli {
             no_color: true,
             json: false,
@@ -1472,6 +1523,7 @@ mod tests {
             config: None,
             command: Commands::GitLog {
                 name: "test".into(),
+                limit: 200,
             },
         };
         assert!(run(cli, &ssh, &cfg, &confirm_yes, &local(), &Timings::zero()).is_ok());
@@ -1482,6 +1534,7 @@ mod tests {
         let cfg = test_config();
         let ssh = MockSsh::new(vec![
             ssh_ok(),                                   // precheck
+            mock_base_sync(),                           // fetch origin/main
             ssh_ok(),                                   // push
             Ok("https://github.com/x/y/pull/1".into()), // gh pr create
         ]);

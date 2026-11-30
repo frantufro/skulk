@@ -13,14 +13,16 @@ use std::time::Duration;
 
 use serde_json::{Value, json};
 
-use crate::commands::list::{WORKTREES_FAILED, agent_state_probe, parse_agent_sessions};
+use crate::commands::list::{
+    WORKTREES_FAILED, agent_state_probe, idle_since_json, parse_agent_sessions,
+};
 use crate::config::{Config, OutputFormat};
 use crate::display::render_json;
 use crate::error::SkulkError;
 use crate::inventory::AgentState;
 use crate::ssh::{LineStream, Ssh, StreamRecv};
 use crate::timings::Clock;
-use crate::util::extract_section;
+use crate::util::{extract_section, rfc3339};
 
 const HEARTBEAT_MS: u64 = 30_000;
 /// The remote prints at least once a second; this much silence means the
@@ -110,6 +112,8 @@ pub(crate) struct AgentView {
     pub url: Option<String>,
     /// tmux `session_created` epoch; 0 when there is no session.
     pub created: i64,
+    /// Epoch mtime of the idle marker, set only while the state is `Idle`.
+    pub idle_since: Option<i64>,
 }
 
 /// The fleet as one remote frame describes it, keyed by agent name.
@@ -142,6 +146,7 @@ pub(crate) fn parse_frame(raw: &str, cfg: &Config) -> Option<Frame> {
                 state: IdleState::from_agent_state(s.state),
                 url: s.url,
                 created: s.created,
+                idle_since: s.idle_since,
             };
             (short(&s.name), view)
         })
@@ -192,6 +197,7 @@ pub(crate) enum Event {
         from: IdleState,
         to: IdleState,
         url: Option<String>,
+        idle_since: Option<i64>,
     },
     Created {
         agent: String,
@@ -362,33 +368,10 @@ fn transition(
                 from,
                 to,
                 url: next.url.clone(),
+                idle_since: next.idle_since,
             })
         }
     }
-}
-
-/// Format epoch milliseconds as an RFC 3339 UTC timestamp with second
-/// precision, e.g. `2026-11-24T10:31:02Z`.
-pub(crate) fn rfc3339(epoch_ms: u64) -> String {
-    let secs = epoch_ms / 1000;
-    let days = i64::try_from(secs / 86_400).unwrap_or(i64::MAX);
-    let rem = secs % 86_400;
-    // Civil-from-days, after Howard Hinnant's date algorithms.
-    let z = days + 719_468;
-    let era = z.div_euclid(146_097);
-    let doe = z.rem_euclid(146_097);
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let day = doy - (153 * mp + 2) / 5 + 1;
-    let month = if mp < 10 { mp + 3 } else { mp - 9 };
-    let year = yoe + era * 400 + i64::from(month <= 2);
-    format!(
-        "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}Z",
-        rem / 3600,
-        rem % 3600 / 60,
-        rem % 60
-    )
 }
 
 /// The JSON line for `event` (without `"v"`, which `render_json` adds).
@@ -398,7 +381,12 @@ pub(crate) fn event_json(event: &Event, ts: &str) -> Value {
             let agents: Vec<Value> = agents
                 .iter()
                 .map(|(name, view)| {
-                    json!({ "name": name, "state": view.state.as_str(), "url": view.url })
+                    json!({
+                        "name": name,
+                        "state": view.state.as_str(),
+                        "url": view.url,
+                        "idle_since": idle_since_json(view.idle_since),
+                    })
                 })
                 .collect();
             json!({ "ts": ts, "type": "snapshot", "agents": agents })
@@ -408,6 +396,7 @@ pub(crate) fn event_json(event: &Event, ts: &str) -> Value {
             from,
             to,
             url,
+            idle_since,
         } => json!({
             "ts": ts,
             "type": "idle_state",
@@ -415,6 +404,7 @@ pub(crate) fn event_json(event: &Event, ts: &str) -> Value {
             "from": from.as_str(),
             "to": to.as_str(),
             "url": url,
+            "idle_since": idle_since_json(*idle_since),
         }),
         Event::Created { agent, state, url } => json!({
             "ts": ts,
@@ -454,6 +444,7 @@ pub(crate) fn event_human(event: &Event, ts: &str) -> Option<String> {
             from,
             to,
             url,
+            ..
         } => format!(
             "{ts} {agent}: {} -> {}{}",
             from.as_str(),
@@ -481,10 +472,7 @@ fn emit(
 ) -> Result<(), SkulkError> {
     let ts = rfc3339(now_ms);
     let line = match format {
-        OutputFormat::Json => Some(
-            render_json(&event_json(event, &ts))
-                .map_err(|e| SkulkError::Output(format!("json serialization failed: {e}")))?,
-        ),
+        OutputFormat::Json => Some(render_json(&event_json(event, &ts))?),
         OutputFormat::Human => event_human(event, &ts),
     };
     if let Some(line) = line {
@@ -919,6 +907,31 @@ mod tests {
     }
 
     #[test]
+    fn parse_frame_reads_idle_since_only_for_idle_agents() {
+        let f = frame(
+            &[
+                A {
+                    marker: Some("idle 1500"),
+                    ..working("a")
+                },
+                A {
+                    marker: Some("busy 1500"),
+                    ..working("b")
+                },
+                A {
+                    marker: None,
+                    ..working("c")
+                },
+            ],
+            &[],
+        );
+
+        assert_eq!(f.agents["a"].idle_since, Some(1_500));
+        assert_eq!(f.agents["b"].idle_since, None);
+        assert_eq!(f.agents["c"].idle_since, None);
+    }
+
+    #[test]
     fn parse_frame_rejects_a_frame_whose_worktree_listing_failed() {
         assert!(parse_frame(&failed_frame_text(), &test_config()).is_none());
     }
@@ -968,6 +981,32 @@ mod tests {
                 from: IdleState::Working,
                 to: IdleState::Idle,
                 url: Some("http://x".into()),
+                idle_since: None,
+            }]
+        );
+    }
+
+    #[test]
+    fn apply_reports_idle_since_with_an_idle_state_change() {
+        let (mut fleet, _) = Fleet::start(&frame(&[working("a")], &[]));
+        let next = frame(
+            &[A {
+                marker: Some("idle 1500"),
+                ..working("a")
+            }],
+            &[],
+        );
+
+        let events = fleet.apply(&next, 0);
+
+        assert_eq!(
+            events,
+            vec![Event::IdleState {
+                agent: "a".into(),
+                from: IdleState::Working,
+                to: IdleState::Idle,
+                url: None,
+                idle_since: Some(1_500),
             }]
         );
     }
@@ -1190,6 +1229,7 @@ mod tests {
                 from: IdleState::Stopped,
                 to: IdleState::Working,
                 url: None,
+                idle_since: None,
             }]
         );
     }
@@ -1197,30 +1237,36 @@ mod tests {
     // ── Rendering ───────────────────────────────────────────────────────
 
     #[test]
-    fn rfc3339_formats_utc_seconds() {
-        assert_eq!(rfc3339(0), "1970-01-01T00:00:00Z");
-        assert_eq!(rfc3339(1_795_516_262_999), "2026-11-24T10:31:02Z");
-        assert_eq!(rfc3339(951_782_400_000), "2000-02-29T00:00:00Z");
-    }
-
-    #[test]
     fn event_json_matches_the_documented_line_format() {
         let ts = "2026-11-24T10:33:40Z";
         let line = |e: &Event| parse(&render_json(&event_json(e, ts)).unwrap());
 
-        let snapshot = line(&Event::Snapshot(vec![(
-            "fix-bug".into(),
-            AgentView {
-                state: IdleState::Working,
-                url: Some("http://h:1".into()),
-                created: 1,
-            },
-        )]));
+        let snapshot = line(&Event::Snapshot(vec![
+            (
+                "fix-bug".into(),
+                AgentView {
+                    state: IdleState::Working,
+                    url: Some("http://h:1".into()),
+                    created: 1,
+                    idle_since: None,
+                },
+            ),
+            (
+                "auth".into(),
+                AgentView {
+                    state: IdleState::Idle,
+                    url: None,
+                    created: 1,
+                    idle_since: Some(1_795_516_262),
+                },
+            ),
+        ]));
         let change = line(&Event::IdleState {
             agent: "fix-bug".into(),
             from: IdleState::Working,
             to: IdleState::Idle,
             url: None,
+            idle_since: Some(1_795_516_262),
         });
         let created = line(&Event::Created {
             agent: "auth".into(),
@@ -1235,11 +1281,11 @@ mod tests {
 
         assert_eq!(
             snapshot,
-            json!({"v":1,"ts":ts,"type":"snapshot","agents":[{"name":"fix-bug","state":"working","url":"http://h:1"}]})
+            json!({"v":1,"ts":ts,"type":"snapshot","agents":[{"name":"fix-bug","state":"working","url":"http://h:1","idle_since":null},{"name":"auth","state":"idle","url":null,"idle_since":"2026-11-24T10:31:02Z"}]})
         );
         assert_eq!(
             change,
-            json!({"v":1,"ts":ts,"type":"idle_state","agent":"fix-bug","from":"working","to":"idle","url":null})
+            json!({"v":1,"ts":ts,"type":"idle_state","agent":"fix-bug","from":"working","to":"idle","url":null,"idle_since":"2026-11-24T10:31:02Z"})
         );
         assert_eq!(
             created,
@@ -1260,6 +1306,7 @@ mod tests {
             from: IdleState::Working,
             to: IdleState::Idle,
             url: Some("http://x".into()),
+            idle_since: None,
         };
         let gone = Event::Gone {
             agent: "a".into(),

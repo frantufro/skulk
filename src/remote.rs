@@ -12,6 +12,7 @@ use crate::agent_ref::AgentRef;
 use crate::config::{Config, DEFAULT_HARNESS, DEFAULT_INIT_SCRIPT};
 use crate::error::SkulkError;
 use crate::ssh::Ssh;
+use crate::submit::{Submission, SubmitPacing, confirm_submission, settle_delay, sleep_arg};
 use crate::util::shell_escape;
 
 /// Seconds the remote waits before pasting an initial prompt, giving the
@@ -124,7 +125,14 @@ fn has_session_command(name: &str, cfg: &Config) -> String {
     format!("tmux has-session -t {}", agent.session_name())
 }
 
-/// Build a shell snippet that atomically writes `busy` to the idle marker.
+/// Idle-marker value skulk writes just before it delivers a prompt.
+///
+/// Readers treat it like `busy`. It differs from `busy` so that the agent's
+/// own `UserPromptSubmit` hook flipping it to `busy` proves the prompt was
+/// actually submitted, not just pasted into the input box.
+pub(crate) const PENDING_MARKER: &str = "pending";
+
+/// Build a shell snippet that atomically writes `pending` to the idle marker.
 ///
 /// Prepended to `tmux send-keys` chains in `cmd_send` and the initial-prompt
 /// delivery so the marker is set before the prompt is delivered. This closes
@@ -133,8 +141,8 @@ fn has_session_command(name: &str, cfg: &Config) -> String {
 /// agent's own `UserPromptSubmit` hook fires asynchronously after Claude Code
 /// reads the terminal input, which can be milliseconds to seconds after
 /// send-keys.
-pub(crate) fn mark_busy_command(session_name: &str) -> String {
-    format!("mkdir -p ~/.skulk/state && printf busy > ~/.skulk/state/{session_name}")
+pub(crate) fn mark_pending_command(session_name: &str) -> String {
+    format!("mkdir -p ~/.skulk/state && printf {PENDING_MARKER} > ~/.skulk/state/{session_name}")
 }
 
 /// Harness launch flags that vary per `new` / `restart` / `upload` call.
@@ -154,8 +162,14 @@ pub(crate) struct SessionStartFailure {
 
 /// Create a git worktree on a fresh branch off the default branch and install
 /// the harness hooks.
-pub(crate) fn create_worktree(ssh: &impl Ssh, name: &str, cfg: &Config) -> Result<(), SkulkError> {
-    ssh.run(&create_worktree_command(name, cfg)).map(|_| ())
+pub(crate) fn create_worktree(
+    ssh: &impl Ssh,
+    name: &str,
+    start: &str,
+    cfg: &Config,
+) -> Result<(), SkulkError> {
+    ssh.run(&create_worktree_command(name, start, cfg))
+        .map(|_| ())
 }
 
 /// Create a git worktree on the agent's existing branch and install the
@@ -262,14 +276,21 @@ pub(crate) fn roll_back_worktree(ssh: &impl Ssh, name: &str, cfg: &Config) {
     }
 }
 
-/// Paste the initial prompt into the agent's session after the startup delay.
+/// Paste the initial prompt into the agent's session after the startup delay,
+/// then confirm the harness submitted it (see [`confirm_submission`]).
+///
+/// `Err` means the paste itself failed; a paste whose Enter never took is
+/// `Ok(Submission::NotSubmitted)`.
 pub(crate) fn send_initial_prompt(
     ssh: &impl Ssh,
     name: &str,
     prompt: &str,
     cfg: &Config,
-) -> Result<(), SkulkError> {
-    ssh.run(&send_prompt_command(name, prompt, cfg)).map(|_| ())
+    pacing: &SubmitPacing,
+) -> Result<Submission, SkulkError> {
+    ssh.run(&send_prompt_command(name, prompt, cfg))?;
+    let session_name = AgentRef::new(name, cfg).session_name();
+    Ok(confirm_submission(ssh, &session_name, prompt, cfg, pacing))
 }
 
 /// Store the prompt on the remote so `skulk replay` can re-send it.
@@ -301,6 +322,9 @@ pub(crate) fn clear_prompt(ssh: &impl Ssh, session_name: &str) -> Result<(), Sku
 ///   skipped and a stderr warning is emitted if the user explicitly requested
 ///   it.
 /// - `--model <name>`: shared.
+/// - `--mcp-config <file>`: Claude Code only, added when `cfg.mcp_config_path` is
+///   set and the file exists at launch (after the init hook, which usually
+///   writes it). Skipped with a stderr warning for other harnesses.
 ///
 /// The init hook is gated on file existence (`[ -f {init_script} ]`), so a
 /// project without `.skulk/init.sh` starts the harness directly. When the hook
@@ -352,8 +376,20 @@ fn build_launch_sequence(
         Some(args) if !args.is_empty() => format!(" {args}"),
         _ => String::new(),
     };
-    let harness_cmd =
-        format!("{harness}{permissions_flag}{remote_control_flag}{model_flag}{extra_args}");
+    let flags = format!("{permissions_flag}{remote_control_flag}{model_flag}{extra_args}");
+    let harness_cmd = match cfg.mcp_config_path.as_deref() {
+        // The file is usually written by the init script, so its existence is
+        // checked at launch, not here. `--mcp-config` takes several values, so
+        // it goes first, where the next token is a flag.
+        Some(mcp) if is_claude => format!(
+            "if [ -f {mcp} ]; then {harness} --mcp-config {mcp}{flags}; else {harness}{flags}; fi"
+        ),
+        Some(_) => {
+            eprintln!("warning: mcp_config is Claude Code only; ignoring for harness '{harness}'");
+            format!("{harness}{flags}")
+        }
+        None => format!("{harness}{flags}"),
+    };
     // Grouping `{ set -a; . ./.env; set +a; }` (not `&&`-chained) guarantees
     // `set +a` runs even if `.env` has a syntax error and sourcing fails —
     // otherwise the shell would stay in auto-export mode and leak locals
@@ -389,8 +425,8 @@ fn hooks_settings_json(session_name: &str) -> String {
 ///
 /// Known limitation: `OpenCode` has no clean equivalent of Claude Code's
 /// `UserPromptSubmit` event (upstream issue #573), so this plugin does not
-/// write the `busy` marker. `Skulk` itself writes `busy` from the send path
-/// (see [`crate::commands::wait::mark_busy_command`]), but a `skulk wait`
+/// write the `busy` marker. `Skulk` itself writes `pending` from the send path
+/// (see [`mark_pending_command`]), but a `skulk wait`
 /// invoked before any prompt has been sent will see the marker as missing
 /// and return immediately as idle.
 ///
@@ -453,17 +489,18 @@ fn opencode_plugin_source(session_name: &str) -> String {
 ///
 /// For any other harness no hook is installed; `skulk wait` will treat the
 /// missing marker file as idle and return immediately.
-fn create_worktree_command(name: &str, cfg: &Config) -> String {
+fn create_worktree_command(name: &str, start: &str, cfg: &Config) -> String {
     let base_path = &cfg.base_path;
     let worktree_base = &cfg.worktree_base;
-    let default_branch = &cfg.default_branch;
     let agent = AgentRef::new(name, cfg);
     let worktree = agent.worktree_path(cfg);
     let branch = agent.branch_name();
-    // `-b {branch}` creates a fresh branch off the default branch for a brand-new agent.
+    // `-b {branch}` creates a fresh branch at `start`, the fetched
+    // `origin/<default_branch>` sha, for a brand-new agent. `--no-track` keeps the agent's branch from tracking it:
+    // its upstream is set to its own remote branch when it is pushed.
     let base = format!(
         "mkdir -p {worktree_base} && cd {base_path} && \
-         git worktree add -b {branch} {worktree} {default_branch}"
+         git worktree add --no-track -b {branch} {worktree} {start}"
     );
     append_harness_hooks(base, name, cfg)
 }
@@ -578,10 +615,21 @@ fn create_tmux_command(
     let worktree = agent.worktree_path(cfg);
     let sequence = build_launch_sequence(name, cfg, remote_control, model, claude_args);
     let escaped = shell_escape(&sequence);
+    let hide_status = hide_status_line_command(&session);
     format!(
         "tmux new-session -d -s {session} -n {AGENT_WINDOW} -c {worktree} && \
+         {hide_status} && \
          tmux send-keys -t {session}:{AGENT_WINDOW} '{escaped}' C-m"
     )
+}
+
+/// Build the tmux command that hides the status line of one agent session.
+///
+/// It sets a session option, so other sessions and the user's global tmux
+/// config keep their status line. Viewers of an agent see only the harness,
+/// and phones get the row back.
+pub(crate) fn hide_status_line_command(session: &str) -> String {
+    format!("tmux set-option -t {session} status off")
 }
 
 /// Build the SSH command to persist an agent's initial prompt to
@@ -627,8 +675,9 @@ fn clear_prompt_command(session_name: &str) -> String {
 /// Uses a tmux named buffer + `paste-buffer -p` (bracketed paste) so multi-line
 /// prompts arrive as a single pasted block rather than line-by-line — each newline
 /// in a `send-keys` call would otherwise submit a partial message to Claude Code.
-/// After the paste we sleep briefly then send Enter separately, which defeats
-/// Claude Code's paste-detection swallowing the trailing Enter as a newline.
+/// After the paste we wait for it to settle, longer for a larger prompt (see
+/// [`settle_delay`]), then send Enter separately: an Enter that arrives while
+/// Claude Code is still taking in the paste is swallowed.
 ///
 /// `paste-buffer -d` deletes the buffer atomically with a successful paste, so a
 /// prompt containing sensitive context never lingers in tmux's server-wide buffer
@@ -637,22 +686,23 @@ fn clear_prompt_command(session_name: &str) -> String {
 /// `paste-buffer` and the buffer leaks, the next attempt for the same agent
 /// overwrites it via `set-buffer`.
 ///
-/// After the has-session check, writes `busy` to the idle marker (see
-/// [`mark_busy_command`]) so a `skulk wait` invoked right after this command
-/// returns sees `busy` instead of a stale `missing`/`idle` marker — the
+/// After the has-session check, writes `pending` to the idle marker (see
+/// [`mark_pending_command`]) so a `skulk wait` invoked right after this command
+/// returns sees a busy agent instead of a stale `missing`/`idle` marker — the
 /// agent's own `UserPromptSubmit` hook fires asynchronously and can lag
 /// behind the paste.
 fn send_prompt_command(name: &str, prompt: &str, cfg: &Config) -> String {
     let escaped = shell_escape(prompt);
     let session_name = AgentRef::new(name, cfg).session_name();
     let buffer = format!("skulk-prompt-{session_name}");
-    let mark_busy = mark_busy_command(&session_name);
+    let mark_pending = mark_pending_command(&session_name);
+    let settle = sleep_arg(settle_delay(prompt.len()));
     format!(
         "sleep {STARTUP_DELAY} && tmux has-session -t {session_name} && \
-         {mark_busy} && \
+         {mark_pending} && \
          tmux set-buffer -b {buffer} -- '{escaped}' && \
          tmux paste-buffer -p -d -t {session_name}:{AGENT_WINDOW} -b {buffer} && \
-         sleep 0.1 && \
+         sleep {settle} && \
          tmux send-keys -t {session_name}:{AGENT_WINDOW} Enter"
     )
 }
@@ -687,11 +737,13 @@ mod tests {
     #[test]
     fn create_worktree_command_generates_correct_shell() {
         let cfg = test_config();
-        let cmd = create_worktree_command("my-task", &cfg);
+        let cmd = create_worktree_command("my-task", "abc1234", &cfg);
         assert!(cmd.contains("mkdir -p ~/test-project-worktrees"));
-        assert!(cmd.contains("git worktree add -b skulk-my-task"));
-        assert!(cmd.contains("~/test-project-worktrees/skulk-my-task"));
-        assert!(cmd.contains("main"));
+        assert!(cmd.contains("git worktree add --no-track -b skulk-my-task"));
+        assert!(
+            cmd.contains("~/test-project-worktrees/skulk-my-task abc1234"),
+            "{cmd}"
+        );
     }
 
     #[test]
@@ -729,7 +781,7 @@ mod tests {
     #[test]
     fn create_worktree_command_installs_hooks_settings_file() {
         let cfg = test_config();
-        let cmd = create_worktree_command("my-task", &cfg);
+        let cmd = create_worktree_command("my-task", "abc1234", &cfg);
         assert!(
             cmd.contains("~/test-project-worktrees/skulk-my-task/.claude"),
             "expected .claude directory creation: {cmd}"
@@ -744,7 +796,7 @@ mod tests {
     fn create_worktree_command_writes_opencode_plugin_for_opencode_harness() {
         let mut cfg = test_config();
         cfg.harness = "opencode".into();
-        let cmd = create_worktree_command("my-task", &cfg);
+        let cmd = create_worktree_command("my-task", "abc1234", &cfg);
         assert!(
             cmd.contains("~/test-project-worktrees/skulk-my-task/.opencode/plugins"),
             "expected .opencode/plugins directory creation: {cmd}"
@@ -764,7 +816,7 @@ mod tests {
         let mut cfg = test_config();
         cfg.harness = "opencode".into();
         cfg.auto_approve_permissions = true;
-        let cmd = create_worktree_command("my-task", &cfg);
+        let cmd = create_worktree_command("my-task", "abc1234", &cfg);
         assert!(
             cmd.contains("~/test-project-worktrees/skulk-my-task/opencode.json"),
             "expected opencode.json write at worktree root: {cmd}"
@@ -782,7 +834,7 @@ mod tests {
         let mut cfg = test_config();
         cfg.harness = "opencode".into();
         cfg.auto_approve_permissions = true;
-        let cmd = create_worktree_command("my-task", &cfg);
+        let cmd = create_worktree_command("my-task", "abc1234", &cfg);
         assert!(
             cmd.contains("[ -e ~/test-project-worktrees/skulk-my-task/opencode.json ] ||"),
             "expected guard against overwriting an existing opencode.json: {cmd}"
@@ -794,7 +846,7 @@ mod tests {
         let mut cfg = test_config();
         cfg.harness = "opencode".into();
         // auto_approve_permissions defaults to false
-        let cmd = create_worktree_command("my-task", &cfg);
+        let cmd = create_worktree_command("my-task", "abc1234", &cfg);
         assert!(
             !cmd.contains("opencode.json"),
             "opencode.json must not appear when auto_approve_permissions=false: {cmd}"
@@ -808,7 +860,7 @@ mod tests {
     #[test]
     fn create_worktree_command_skips_opencode_json_for_claude_harness() {
         let cfg = test_config();
-        let cmd = create_worktree_command("my-task", &cfg);
+        let cmd = create_worktree_command("my-task", "abc1234", &cfg);
         assert!(
             !cmd.contains("opencode.json"),
             "opencode.json must not appear for claude harness: {cmd}"
@@ -821,7 +873,7 @@ mod tests {
         // treat the absent marker as idle.
         let mut cfg = test_config();
         cfg.harness = "custom-harness".into();
-        let cmd = create_worktree_command("my-task", &cfg);
+        let cmd = create_worktree_command("my-task", "abc1234", &cfg);
         assert!(cmd.contains("git worktree add"));
         assert!(
             !cmd.contains(".claude") && !cmd.contains(".opencode"),
@@ -1074,6 +1126,60 @@ mod tests {
     }
 
     #[test]
+    fn create_tmux_command_hides_the_status_line_before_launching() {
+        let cfg = test_config();
+        let cmd = create_tmux_command("my-task", &cfg, false, None, None);
+        let create = cmd.find("tmux new-session").expect("new-session missing");
+        let hide = cmd
+            .find(&hide_status_line_command("skulk-my-task"))
+            .expect("status off missing");
+        let launch = cmd.find("tmux send-keys").expect("send-keys missing");
+        assert!(create < hide && hide < launch, "got: {cmd}");
+    }
+
+    #[test]
+    fn hide_status_line_command_sets_the_session_option_only() {
+        assert_eq!(
+            hide_status_line_command("skulk-my-task"),
+            "tmux set-option -t skulk-my-task status off"
+        );
+    }
+
+    #[test]
+    fn new_agent_session_has_the_status_line_off_on_a_real_tmux() {
+        let tmux = PrivateTmux::start(0);
+        let cfg = Config {
+            harness: "true".to_string(),
+            ..test_config()
+        };
+        tmux.sh("mkdir -p ~/test-project-worktrees/skulk-my-task");
+
+        tmux.sh(&create_tmux_command("my-task", &cfg, false, None, None));
+
+        let session = tmux.sh("tmux show-options -t skulk-my-task -v status");
+        assert_eq!(session.trim(), "off");
+        let global = tmux.sh("tmux show-options -g -v status");
+        assert_eq!(global.trim(), "on", "the global option must stay untouched");
+        let keeper = tmux.sh("tmux display-message -p -t keeper '#{status}'");
+        assert_eq!(
+            keeper.trim(),
+            "on",
+            "other sessions must keep their status line"
+        );
+    }
+
+    #[test]
+    fn hide_status_line_turns_off_an_existing_sessions_status_line_on_a_real_tmux() {
+        let tmux = PrivateTmux::start(0);
+        tmux.sh("tmux new-session -d -s skulk-my-task -n agent cat");
+
+        tmux.sh(&hide_status_line_command("skulk-my-task"));
+
+        let status = tmux.sh("tmux display-message -p -t skulk-my-task '#{status}'");
+        assert_eq!(status.trim(), "off");
+    }
+
+    #[test]
     fn create_tmux_command_launches_in_the_agent_window() {
         let cfg = test_config();
         let cmd = create_tmux_command("my-task", &cfg, false, None, None);
@@ -1148,9 +1254,7 @@ mod tests {
 
     #[test]
     fn respawn_window_refuses_the_first_window_of_a_session_without_an_agent_window() {
-        let Some(tmux) = PrivateTmux::start(0) else {
-            return;
-        };
+        let tmux = PrivateTmux::start(0);
         tmux.sh("tmux new-session -d -s skulk-my-task -n claude cat && \
              tmux new-window -d -t skulk-my-task -n server cat");
         let pid = tmux.sh("tmux display-message -p -t skulk-my-task:=claude '#{pane_pid}'");
@@ -1170,9 +1274,7 @@ mod tests {
 
     #[test]
     fn respawn_window_still_restarts_other_windows_of_a_session_without_an_agent_window() {
-        let Some(tmux) = PrivateTmux::start(0) else {
-            return;
-        };
+        let tmux = PrivateTmux::start(0);
         tmux.sh("tmux new-session -d -s skulk-my-task -n claude cat && \
              tmux new-window -d -t skulk-my-task -n server cat");
         let pid = tmux.sh("tmux display-message -p -t skulk-my-task:=server '#{pane_pid}'");
@@ -1186,9 +1288,7 @@ mod tests {
 
     #[test]
     fn respawn_window_reports_a_missing_window() {
-        let Some(tmux) = PrivateTmux::start(0) else {
-            return;
-        };
+        let tmux = PrivateTmux::start(0);
         tmux.sh("tmux new-session -d -s skulk-my-task -n agent cat");
         let cfg = test_config();
 
@@ -1206,9 +1306,7 @@ mod tests {
 
     #[test]
     fn resolved_named_window_reads_that_window_not_the_agent_one() {
-        let Some(tmux) = PrivateTmux::start(0) else {
-            return;
-        };
+        let tmux = PrivateTmux::start(0);
         tmux.sh("tmux new-session -d -s skulk-my-task -n agent cat && \
              tmux new-window -d -t skulk-my-task -n server 'echo SERVER-LOG; exec cat'");
         let resolve = resolve_window("skulk-my-task", Some("server"));
@@ -1223,9 +1321,7 @@ mod tests {
 
     #[test]
     fn resolved_named_window_does_not_prefix_match() {
-        let Some(tmux) = PrivateTmux::start(0) else {
-            return;
-        };
+        let tmux = PrivateTmux::start(0);
         tmux.sh("tmux new-session -d -s skulk-my-task -n agent cat && \
              tmux new-window -d -t skulk-my-task -n server cat");
         let resolve = resolve_window("skulk-my-task", Some("serv"));
@@ -1244,9 +1340,7 @@ mod tests {
 
     #[test]
     fn respawned_window_reruns_its_command_and_leaves_the_agent_alone() {
-        let Some(tmux) = PrivateTmux::start(0) else {
-            return;
-        };
+        let tmux = PrivateTmux::start(0);
         let counter = tmux.dir().join("starts");
         let counter = counter.display();
         tmux.sh(&format!(
@@ -1273,9 +1367,7 @@ mod tests {
 
     #[test]
     fn respawned_window_restarts_a_command_that_already_exited() {
-        let Some(tmux) = PrivateTmux::start(0) else {
-            return;
-        };
+        let tmux = PrivateTmux::start(0);
         let counter = tmux.dir().join("starts");
         let counter = counter.display();
         tmux.sh(&format!(
@@ -1318,9 +1410,7 @@ mod tests {
 
     #[test]
     fn resolved_window_is_the_named_agent_window_when_server_window_is_active() {
-        let Some(tmux) = PrivateTmux::start(0) else {
-            return;
-        };
+        let tmux = PrivateTmux::start(0);
         tmux.sh("tmux new-session -d -s skulk-my-task -n agent cat && \
              tmux new-window -t skulk-my-task -n server cat");
         assert_eq!(active_window_name(&tmux), "server");
@@ -1336,9 +1426,7 @@ mod tests {
 
     #[test]
     fn resolved_window_falls_back_to_window_zero_in_an_unnamed_session() {
-        let Some(tmux) = PrivateTmux::start(0) else {
-            return;
-        };
+        let tmux = PrivateTmux::start(0);
         tmux.sh("tmux new-session -d -s skulk-my-task cat && \
              tmux new-window -t skulk-my-task -n server cat");
         assert_eq!(active_window_name(&tmux), "server");
@@ -1354,9 +1442,7 @@ mod tests {
 
     #[test]
     fn resolved_window_falls_back_to_window_one_when_base_index_is_one() {
-        let Some(tmux) = PrivateTmux::start(1) else {
-            return;
-        };
+        let tmux = PrivateTmux::start(1);
         tmux.sh("tmux new-session -d -s skulk-my-task cat && \
              tmux new-window -t skulk-my-task -n server cat");
         let indexes = tmux.sh("tmux list-windows -t skulk-my-task -F '#{window_index}'");
@@ -1384,16 +1470,18 @@ mod tests {
     }
 
     #[test]
-    fn send_prompt_command_marks_busy_before_paste() {
+    fn send_prompt_command_marks_pending_before_paste() {
         let cfg = test_config();
         let cmd = send_prompt_command("my-task", "fix the bug", &cfg);
-        let busy_idx = cmd.find("printf busy").expect("busy marker write missing");
+        let busy_idx = cmd
+            .find("printf pending")
+            .expect("pending marker write missing");
         let paste_idx = cmd
             .find("tmux paste-buffer")
             .expect("paste-buffer step missing");
         assert!(
             busy_idx < paste_idx,
-            "busy marker must be written before paste: {cmd}"
+            "pending marker must be written before paste: {cmd}"
         );
     }
 
@@ -1403,7 +1491,7 @@ mod tests {
         let cmd = send_prompt_command("my-task", "fix the bug", &cfg);
         let paste_idx = cmd.find("tmux paste-buffer").expect("paste step missing");
         let submit_sleep_idx = cmd[paste_idx..]
-            .find("sleep 0.1")
+            .find("sleep 0.200")
             .map(|i| i + paste_idx)
             .expect("submit delay missing");
         let enter_idx = cmd[submit_sleep_idx..]
@@ -1413,6 +1501,68 @@ mod tests {
         assert!(paste_idx < submit_sleep_idx);
         assert!(submit_sleep_idx < enter_idx);
         assert!(cmd[enter_idx..].contains("Enter"));
+    }
+
+    #[test]
+    fn send_prompt_command_lets_a_large_paste_settle_longer_before_enter() {
+        let cfg = test_config();
+        let prompt = "x".repeat(10 * 1024);
+        let cmd = send_prompt_command("my-task", &prompt, &cfg);
+        let paste_idx = cmd.find("tmux paste-buffer").expect("paste step missing");
+        assert!(
+            cmd[paste_idx..].contains("sleep 1.200 && "),
+            "10 KiB prompt should settle for 1.2s: {}",
+            &cmd[paste_idx..]
+        );
+    }
+
+    #[test]
+    fn send_initial_prompt_resends_enter_until_submitted() {
+        let cfg = test_config();
+        let ssh = MockSsh::new(vec![
+            ssh_ok(), // paste + first Enter
+            crate::submit::probe_frame("pending", "> [Pasted text #1 +79 lines]"),
+            ssh_ok(), // second Enter
+            crate::submit::probe_frame("busy", ""),
+        ]);
+
+        let result =
+            send_initial_prompt(&ssh, "my-task", "fix it", &cfg, &SubmitPacing::zero()).unwrap();
+
+        assert_eq!(result, Submission::Submitted);
+        assert!(ssh.calls()[2].contains("skulk-my-task"));
+        assert!(ssh.calls()[2].ends_with("Enter"));
+    }
+
+    #[test]
+    fn send_initial_prompt_reports_not_submitted_when_input_stays_stuck() {
+        let cfg = test_config();
+        let stuck = || crate::submit::probe_frame("pending", "> [Pasted text #1 +79 lines]");
+        let ssh = MockSsh::new(vec![
+            ssh_ok(),
+            stuck(),
+            ssh_ok(),
+            stuck(),
+            ssh_ok(),
+            stuck(),
+            ssh_ok(), // marker back to idle
+        ]);
+
+        let result =
+            send_initial_prompt(&ssh, "my-task", "fix it", &cfg, &SubmitPacing::zero()).unwrap();
+
+        assert_eq!(result, Submission::NotSubmitted);
+    }
+
+    #[test]
+    fn send_initial_prompt_fails_when_paste_fails() {
+        let cfg = test_config();
+        let ssh = MockSsh::new(vec![ssh_err("no session")]);
+
+        let result = send_initial_prompt(&ssh, "my-task", "fix it", &cfg, &SubmitPacing::zero());
+
+        assert!(result.is_err());
+        assert_eq!(ssh.calls().len(), 1, "no probes after a failed paste");
     }
 
     #[test]
@@ -1686,6 +1836,130 @@ mod tests {
     }
 
     #[test]
+    fn build_launch_sequence_omits_mcp_config_when_unset() {
+        let cfg = test_config();
+        let seq = build_launch_sequence("my-task", &cfg, false, None, None);
+        assert!(
+            !seq.contains("--mcp-config"),
+            "no --mcp-config without mcp_config: {seq}"
+        );
+    }
+
+    #[test]
+    fn build_launch_sequence_adds_mcp_config_only_when_file_exists() {
+        let mut cfg = test_config();
+        cfg.mcp_config_path = Some("tmp/mcp.json".into());
+        let seq = build_launch_sequence("my-task", &cfg, false, None, None);
+        assert!(
+            seq.contains(
+                "if [ -f tmp/mcp.json ]; then \
+                 claude --mcp-config tmp/mcp.json --dangerously-skip-permissions; \
+                 else claude --dangerously-skip-permissions; fi"
+            ),
+            "expected launch gated on the mcp config file: {seq}"
+        );
+    }
+
+    #[test]
+    fn build_launch_sequence_puts_mcp_config_before_other_flags() {
+        // --mcp-config takes several values, so it must be followed by a flag,
+        // never by a bare argument from claude_args.
+        let mut cfg = test_config();
+        cfg.mcp_config_path = Some("tmp/mcp.json".into());
+        let seq = build_launch_sequence("my-task", &cfg, true, Some("opus"), Some("extra"));
+        assert!(
+            seq.contains(
+                "claude --mcp-config tmp/mcp.json --dangerously-skip-permissions \
+                 --remote-control skulk-my-task --model opus extra;"
+            ),
+            "expected --mcp-config right after the binary: {seq}"
+        );
+    }
+
+    #[test]
+    fn build_launch_sequence_checks_mcp_config_after_init_script() {
+        let mut cfg = test_config();
+        cfg.mcp_config_path = Some("tmp/mcp.json".into());
+        let seq = build_launch_sequence("my-task", &cfg, false, None, None);
+        let init_idx = seq.find("bash .skulk/init.sh").expect("init hook missing");
+        let mcp_idx = seq.find("[ -f tmp/mcp.json ]").expect("mcp check missing");
+        assert!(
+            init_idx < mcp_idx,
+            "mcp config must be checked after init.sh: {seq}"
+        );
+    }
+
+    #[test]
+    fn build_launch_sequence_skips_mcp_config_for_non_claude_harness() {
+        let mut cfg = test_config();
+        cfg.harness = "opencode".into();
+        cfg.mcp_config_path = Some("tmp/mcp.json".into());
+        let seq = build_launch_sequence("my-task", &cfg, false, None, None);
+        assert!(
+            !seq.contains("--mcp-config") && !seq.contains("tmp/mcp.json"),
+            "opencode launch must not include --mcp-config: {seq}"
+        );
+    }
+
+    /// Runs the launch sequence in `sh` inside a scratch worktree, with a stub
+    /// `claude` on `PATH` that prints its arguments.
+    fn run_launch_sequence_with_stub(cfg: &Config, init_sh: Option<&str>) -> String {
+        let dir = std::env::temp_dir().join(format!(
+            "skulk_launch_mcp_{}_{}",
+            std::process::id(),
+            init_sh.is_some()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let bin = dir.join("bin");
+        let wt = dir.join("wt");
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::create_dir_all(wt.join(".skulk")).unwrap();
+        let stub = bin.join("claude");
+        std::fs::write(&stub, "#!/bin/sh\necho \"ARGS: $*\"\n").unwrap();
+        std::process::Command::new("chmod")
+            .args(["+x", stub.to_str().unwrap()])
+            .status()
+            .unwrap();
+        if let Some(script) = init_sh {
+            std::fs::write(wt.join(".skulk/init.sh"), script).unwrap();
+        }
+        let seq = build_launch_sequence("my-task", cfg, false, None, None);
+        let path = format!(
+            "{}:{}",
+            bin.display(),
+            std::env::var("PATH").unwrap_or_default()
+        );
+        let out = std::process::Command::new("sh")
+            .args(["-c", &seq])
+            .current_dir(&wt)
+            .env("PATH", path)
+            .output()
+            .unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    }
+
+    #[test]
+    fn launch_runs_claude_without_mcp_config_when_file_missing() {
+        let mut cfg = test_config();
+        cfg.mcp_config_path = Some("tmp/mcp.json".into());
+        let out = run_launch_sequence_with_stub(&cfg, None);
+        assert_eq!(out.trim(), "ARGS: --dangerously-skip-permissions");
+    }
+
+    #[test]
+    fn launch_passes_mcp_config_written_by_init_script() {
+        let mut cfg = test_config();
+        cfg.mcp_config_path = Some("tmp/mcp.json".into());
+        let init = "mkdir -p tmp && echo '{}' > tmp/mcp.json\n";
+        let out = run_launch_sequence_with_stub(&cfg, Some(init));
+        assert_eq!(
+            out.trim(),
+            "ARGS: --mcp-config tmp/mcp.json --dangerously-skip-permissions"
+        );
+    }
+
+    #[test]
     fn build_launch_sequence_threads_remaining_flags_through_opencode() {
         // Regression guard: --model and claude_args must attach to the
         // configured harness binary. --remote-control and
@@ -1776,10 +2050,10 @@ mod tests {
     }
 
     #[test]
-    fn mark_busy_command_writes_busy_to_session_marker() {
+    fn mark_pending_command_writes_pending_to_session_marker() {
         assert_eq!(
-            mark_busy_command("skulk-my-task"),
-            "mkdir -p ~/.skulk/state && printf busy > ~/.skulk/state/skulk-my-task"
+            mark_pending_command("skulk-my-task"),
+            "mkdir -p ~/.skulk/state && printf pending > ~/.skulk/state/skulk-my-task"
         );
     }
 

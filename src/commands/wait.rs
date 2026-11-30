@@ -28,8 +28,9 @@ pub(crate) fn json_wait_result(name: &str, success: bool, reason: Option<&str>) 
 ///
 /// The marker file is maintained by the Stop and `UserPromptSubmit` hooks
 /// installed at agent creation (see `remote::hooks_settings_json`).
-/// It contains either `idle` or `busy`. If the file doesn't exist yet
-/// (the agent has never processed a turn) the command prints `missing`.
+/// It contains `idle`, `busy`, or `pending` (skulk is delivering a prompt;
+/// read as busy). If the file doesn't exist yet (the agent has never
+/// processed a turn) the command prints `missing`.
 pub(crate) fn wait_state_command(name: &str, cfg: &Config) -> String {
     let agent = AgentRef::new(name, cfg);
     format!(
@@ -47,8 +48,9 @@ pub(crate) fn wait_state_command(name: &str, cfg: &Config) -> String {
 /// `poll_interval` and `timeout` are exposed for testing; production callers
 /// supply them from `Timings` and the CLI flag respectively. The timeout is
 /// checked after each poll that sees `busy`, so the function always attempts
-/// at least one poll and returns a `Diagnostic` if the agent stays busy
-/// past the deadline.
+/// at least one poll. If the agent stays busy past the deadline it returns a
+/// `Diagnostic`, or with `--json` prints the timeout payload to stdout and
+/// returns `CommandExit(1)`.
 pub(crate) fn cmd_wait(
     ssh: &impl Ssh,
     name: &str,
@@ -57,19 +59,57 @@ pub(crate) fn cmd_wait(
     timeout: Duration,
 ) -> Result<(), SkulkError> {
     let agent = Agent::resolve(name, cfg)?;
-    wait_for_agent(ssh, &agent, cfg, poll_interval, timeout)
+    match wait_for_agent(ssh, &agent, cfg, poll_interval, timeout)? {
+        WaitOutcome::Idle => Ok(()),
+        WaitOutcome::TimedOut => Err(timeout_error(&[agent], cfg, timeout)),
+    }
 }
 
-/// The wait loop for an already-resolved agent.
+/// How waiting for one agent ended, short of an error.
+#[derive(Debug, PartialEq, Eq)]
+enum WaitOutcome {
+    Idle,
+    TimedOut,
+}
+
+/// The error a wait returns when `timed_out` (never empty) did not become
+/// idle in time.
+///
+/// With `--json` the timeout is the one failure reported on stdout (printed
+/// by [`wait_for_agent`]), so the error carries only the exit code and io.rs
+/// adds no second JSON object on stderr.
+fn timeout_error(timed_out: &[Agent], cfg: &Config, timeout: Duration) -> SkulkError {
+    if cfg.output_format == OutputFormat::Json {
+        return SkulkError::CommandExit(1);
+    }
+    let sessions: Vec<String> = timed_out.iter().map(Agent::session_name).collect();
+    let suggestion = match timed_out {
+        [agent] => format!(
+            "Inspect the agent: `skulk connect {}` (or raise --timeout).",
+            agent.name()
+        ),
+        _ => "Inspect each agent with `skulk connect <name>` (or raise --timeout).".to_string(),
+    };
+    SkulkError::Diagnostic {
+        message: format!(
+            "Timed out after {}s waiting for {} to become idle.",
+            timeout.as_secs(),
+            sessions.join(", ")
+        ),
+        suggestion,
+    }
+}
+
+/// The wait loop for an already-resolved agent. Prints the agent's result
+/// (idle, or with `--json` the timeout payload) and reports how it ended.
 fn wait_for_agent(
     ssh: &impl Ssh,
     agent: &Agent,
     cfg: &Config,
     poll_interval: Duration,
     timeout: Duration,
-) -> Result<(), SkulkError> {
+) -> Result<WaitOutcome, SkulkError> {
     let name = agent.name();
-    let session_name = agent.session_name();
 
     remote::ensure_session_exists(ssh, name, cfg).map_err(|e| agent.classify(e))?;
 
@@ -81,32 +121,17 @@ fn wait_for_agent(
         let trimmed = state.trim();
         if trimmed == "idle" || trimmed == "missing" {
             if cfg.output_format == OutputFormat::Json {
-                emit_json(&json_wait_result(name, true, None));
+                emit_json(&json_wait_result(name, true, None))?;
             } else {
-                eprintln!("Agent {session_name} is idle.");
+                eprintln!("Agent {} is idle.", agent.session_name());
             }
-            return Ok(());
+            return Ok(WaitOutcome::Idle);
         }
         if start.elapsed() >= timeout {
-            let message = format!(
-                "Timed out after {}s waiting for {session_name} to become idle.",
-                timeout.as_secs()
-            );
-            let suggestion =
-                format!("Inspect the agent: `skulk connect {name}` (or raise --timeout).");
             if cfg.output_format == OutputFormat::Json {
-                // Emit the structured timeout payload and exit with code 1
-                // directly. Returning Err here would cause io.rs to also emit
-                // a JSON error object to stderr, giving consumers two JSON
-                // objects across two streams. The non-zero exit code is the
-                // machine-readable signal; the stdout payload carries the detail.
-                emit_json(&json_wait_result(name, false, Some("timeout")));
-                std::process::exit(1);
+                emit_json(&json_wait_result(name, false, Some("timeout")))?;
             }
-            return Err(SkulkError::Diagnostic {
-                message,
-                suggestion,
-            });
+            return Ok(WaitOutcome::TimedOut);
         }
         std::thread::sleep(poll_interval);
     }
@@ -114,9 +139,11 @@ fn wait_for_agent(
 
 /// Block until every running agent on the host is idle.
 ///
-/// Walks the inventory once, then calls [`cmd_wait`] for each session in
-/// turn. A host with no running agents is a no-op (just logs a message).
-/// `timeout` applies per agent, not in aggregate.
+/// Walks the inventory once, then waits for each session in turn. A host
+/// with no running agents is a no-op (just logs a message). `timeout`
+/// applies per agent, not in aggregate. A timed-out agent does not stop the
+/// walk: every agent gets its result, and the command fails at the end,
+/// naming each agent that timed out, if any did.
 pub(crate) fn cmd_wait_all(
     ssh: &impl Ssh,
     cfg: &Config,
@@ -128,11 +155,18 @@ pub(crate) fn cmd_wait_all(
         eprintln!("No running agents.");
         return Ok(());
     }
+    let mut timed_out = Vec::new();
     for session in &inv.sessions {
         let agent = Agent::from_qualified(session, cfg);
-        wait_for_agent(ssh, &agent, cfg, poll_interval, timeout)?;
+        if wait_for_agent(ssh, &agent, cfg, poll_interval, timeout)? == WaitOutcome::TimedOut {
+            timed_out.push(agent);
+        }
     }
-    Ok(())
+    if timed_out.is_empty() {
+        Ok(())
+    } else {
+        Err(timeout_error(&timed_out, cfg, timeout))
+    }
 }
 
 /// Dispatch `skulk wait` between a single agent and `--all`.
@@ -225,6 +259,19 @@ mod tests {
         let cfg = test_config();
         let ssh = MockSsh::new(vec![ssh_ok(), Ok("idle".into())]);
         assert!(cmd_wait(&ssh, "test", &cfg, Duration::ZERO, Duration::ZERO).is_ok());
+    }
+
+    #[test]
+    fn cmd_wait_keeps_polling_while_prompt_is_pending() {
+        let cfg = test_config();
+        let ssh = MockSsh::new(vec![
+            ssh_ok(),
+            Ok("pending".into()),
+            Ok("busy".into()),
+            Ok("idle".into()),
+        ]);
+        assert!(cmd_wait(&ssh, "test", &cfg, Duration::ZERO, Duration::from_secs(60)).is_ok());
+        assert_eq!(ssh.calls().len(), 4);
     }
 
     #[test]
@@ -353,6 +400,99 @@ mod tests {
                 "expected timeout message, got: {message}"
             );
         });
+    }
+
+    #[test]
+    fn cmd_wait_json_timeout_returns_command_exit_1() {
+        // The timeout payload goes to stdout; the error carries only the exit
+        // code so io.rs exits 1 without printing a second JSON object.
+        let cfg = test_config_with_format(OutputFormat::Json);
+        let ssh = MockSsh::new(vec![
+            ssh_ok(),          // has-session
+            Ok("busy".into()), // first poll, then timeout fires
+        ]);
+
+        let result = cmd_wait(&ssh, "test", &cfg, Duration::ZERO, Duration::ZERO);
+
+        assert_err!(result, SkulkError::CommandExit(1) => {});
+    }
+
+    #[test]
+    fn cmd_wait_all_human_waits_for_every_agent_after_a_timeout() {
+        let cfg = test_config_with_format(OutputFormat::Human);
+        let ssh = MockSsh::new(vec![
+            Ok(mock_inventory(&["skulk-alpha", "skulk-beta"], &[], &[])),
+            ssh_ok(),          // has-session alpha
+            Ok("busy".into()), // alpha busy, times out
+            ssh_ok(),          // has-session beta
+            Ok("idle".into()), // beta idle
+        ]);
+
+        let result = cmd_wait_all(&ssh, &cfg, Duration::ZERO, Duration::ZERO);
+
+        assert_eq!(ssh.calls().len(), 5, "beta must still be polled");
+        assert_err!(result, SkulkError::Diagnostic { message, suggestion } => {
+            assert_eq!(
+                message,
+                "Timed out after 0s waiting for skulk-alpha to become idle."
+            );
+            assert!(suggestion.contains("skulk connect alpha"), "got: {suggestion}");
+        });
+    }
+
+    #[test]
+    fn cmd_wait_all_human_names_every_agent_that_timed_out() {
+        let cfg = test_config_with_format(OutputFormat::Human);
+        let ssh = MockSsh::new(vec![
+            Ok(mock_inventory(&["skulk-alpha", "skulk-beta"], &[], &[])),
+            ssh_ok(),          // has-session alpha
+            Ok("busy".into()), // alpha times out
+            ssh_ok(),          // has-session beta
+            Ok("busy".into()), // beta times out
+        ]);
+
+        let result = cmd_wait_all(&ssh, &cfg, Duration::ZERO, Duration::ZERO);
+
+        assert_err!(result, SkulkError::Diagnostic { message, .. } => {
+            assert_eq!(
+                message,
+                "Timed out after 0s waiting for skulk-alpha, skulk-beta to become idle."
+            );
+        });
+    }
+
+    #[test]
+    fn cmd_wait_all_json_waits_for_every_agent_after_a_timeout() {
+        let cfg = test_config_with_format(OutputFormat::Json);
+        let ssh = MockSsh::new(vec![
+            Ok(mock_inventory(&["skulk-alpha", "skulk-beta"], &[], &[])),
+            ssh_ok(),          // has-session alpha
+            Ok("busy".into()), // alpha busy, times out
+            ssh_ok(),          // has-session beta
+            Ok("idle".into()), // beta idle
+        ]);
+
+        let result = cmd_wait_all(&ssh, &cfg, Duration::ZERO, Duration::ZERO);
+
+        assert_err!(result, SkulkError::CommandExit(1) => {});
+        assert_eq!(ssh.calls().len(), 5, "beta must still be polled");
+    }
+
+    #[test]
+    fn cmd_wait_all_json_stops_at_an_error_that_is_not_a_timeout() {
+        let cfg = test_config_with_format(OutputFormat::Json);
+        let ssh = MockSsh::new(vec![
+            Ok(mock_inventory(&["skulk-alpha", "skulk-beta"], &[], &[])),
+            ssh_ok(),          // has-session alpha
+            Ok("busy".into()), // alpha busy, times out
+            Err(SkulkError::SshFailed(
+                "can't find session: skulk-beta".into(),
+            )),
+        ]);
+
+        let result = cmd_wait_all(&ssh, &cfg, Duration::ZERO, Duration::ZERO);
+
+        assert_err!(result, SkulkError::NotFound(_) => {});
     }
 
     #[test]

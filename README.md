@@ -86,7 +86,7 @@ default_branch = "main"
 | `session_prefix` | Prefix for tmux sessions and git branches |
 | `base_path` | Path to the main git clone on the remote |
 | `worktree_base` | Directory where agent worktrees are created |
-| `default_branch` | Branch that new worktrees are based on (default: `main`) |
+| `default_branch` | Branch on `origin` that new worktrees start from and `diff`, `git-log` and `ship` compare against (default: `main`) |
 | `harness` | Agent harness to use: `claude` (default) or `opencode` |
 
 The config file is searched upward from your current directory, so you can place it at your project root.
@@ -204,7 +204,7 @@ skulk gc --dry-run
 | **Setup** | |
 | `skulk init` | Interactive setup wizard — generates config and optionally provisions the remote server |
 | `skulk doctor` | Health check — verify SSH, tools, base clone, and worktree directory |
-| `skulk pull` | Update the base clone (`git pull --ff-only`) |
+| `skulk pull` | Fetch and fast-forward the base clone's default branch; refuses, and says why, when it can't fast-forward |
 | **Create** | |
 | `skulk new <name>` | Create a new agent with its own worktree (`--from`, `--github`, `--model`, `--claude-args`, `--remote-control`) |
 | **Observe** | |
@@ -219,10 +219,11 @@ skulk gc --dry-run
 | `skulk send <name> <prompt>` | Send a prompt to a running agent (`--from` to read from a file) |
 | `skulk put <name> <file> [<dest>]` | Copy a local file into the agent's worktree and print its absolute remote path. Default destination is `tmp/bzworkspace-uploads/<file name>`, numbered (`image-1.png`, …) when taken; an explicit `<dest>` (relative to the worktree) is overwritten. Refuses paths that leave the worktree through a symlink |
 | `skulk get <name> <path> [<dest>]` | Copy a file (or a directory with `--recursive`) out of the agent's worktree. A file goes to `<dest>` or into it when it is a directory; a directory's contents go into `<dest>`; the default is the current directory under the same name. `--list` reports files and sizes without copying. Refuses `..`, absolute paths and symlinks leading outside the worktree; symlinks that stay inside are copied as regular files. Capped at 200 MB (200,000,000 bytes) per call (`--max-mb`) |
+| `skulk exec <name> -- <cmd> [args…]` | Run a one-off command (e.g. `bin/rails db:migrate`) in the agent's worktree with its session's environment (`SKULK_*`, the worktree's `.env`, and the `env` of `.claude/settings.local.json`). Each argument reaches the command verbatim, and `.env` is read as `KEY=VALUE` data, not run as shell code. Output streams and skulk exits with the command's code (a failure to reach the host or to start the command is reported as a skulk error, exit 1, instead); `--json` returns `{"v":1,"agent","exit_code","timed_out","stdout","stderr","stdout_truncated","stderr_truncated"}` with each stream capped at 1 MiB, and a failing command is not a skulk error. `--timeout <secs>` kills the command and its children (TERM, then KILL within 5s if any survive) and reports exit code 124. Needs `bash` on the remote |
 | `skulk restart-window <name> <window>` | Restart one window of the agent's session (e.g. the dev server in `server`) with the command it was created with — see [Init Hook](#per-agent-setup-init-hook) |
 | **Review** | |
-| `skulk diff <name>` | Show git diff against the default branch (`--stat`, `--name-only`) |
-| `skulk git-log <name>` | Show commits on the agent's branch not in the default branch |
+| `skulk diff <name>` | Show git diff against `origin/<default_branch>` (`--stat`, `--name-only`) |
+| `skulk git-log <name>` | Show commits on the agent's branch not in `origin/<default_branch>`; `--json` adds per-commit details, `--limit N` caps them |
 | `skulk transcript <name>` | Dump full tmux scrollback (`--output` to write to a file) |
 | **Ship** | |
 | `skulk push <name>` | Push the agent's branch to origin |
@@ -271,6 +272,14 @@ Then `skulk logs <name> --window server` shows its output (`--follow` and `--lin
 ```bash
 mkdir -p "$SKULK_WORKTREE/tmp"
 echo "http://localhost:$PORT" > "$SKULK_WORKTREE/tmp/dev-server-url"
+```
+
+**Per-agent MCP config:** Claude Code keeps project MCP overrides per repository, not per worktree, so `init.sh` can't repoint a project MCP server (for example, one served by your app on this agent's port) for a single agent. Instead, set `mcp_config = "tmp/mcp.json"` in `.skulk/config.toml` and have `init.sh` write that file in the worktree. When the file exists at launch, skulk starts Claude with `--mcp-config tmp/mcp.json`; when it doesn't, Claude starts as usual. Claude Code only: other harnesses ignore it, with a warning.
+
+```bash
+mkdir -p "$SKULK_WORKTREE/tmp"
+printf '{"mcpServers":{"my-app":{"type":"http","url":"http://localhost:%s/mcp"}}}\n' "$PORT" \
+  > "$SKULK_WORKTREE/tmp/mcp.json"
 ```
 
 `skulk init` writes `.skulk/init.sh.example` — rename it to `.skulk/init.sh` and customize to enable.
@@ -358,7 +367,8 @@ skulk init ──────SSH──►  Tests connectivity
                          Clones repo to base_path
                          Creates worktree_base directory
 
-skulk new auth ──SSH──►  git worktree add <worktree_base>/<prefix>auth
+skulk new auth ──SSH──►  git fetch origin <default_branch>
+                         git worktree add <worktree_base>/<prefix>auth origin/<default_branch>
                          tmux new-session -d -s <prefix>auth
                          (starts claude in the worktree)
 
@@ -434,7 +444,7 @@ skulk new -bad-name       # invalid (leading hyphen)
 | `--recursive`, `-r` | `get` | Copy a directory and everything under it |
 | `--list` | `get` | List the files (path relative to the worktree, bytes) instead of copying |
 | `--max-mb <MB>` | `get` | Refuse when the files total more than this many megabytes, where 1 MB = 1,000,000 bytes (default: 200) |
-| `--all` | `wait` | Wait for every running agent instead of one |
+| `--all` | `wait` | Wait for every running agent instead of one. An agent that times out does not stop the wait for the others; skulk exits 1 at the end if any timed out |
 | `--timeout <SECS>` | `wait` | Maximum seconds to wait before giving up (default: 1800; applies per agent with `--all`) |
 | `--force` | `pull` | Hard-reset to `origin/main` instead of fast-forward |
 | `--force` | `destroy`, `destroy-all` | Skip the confirmation prompt |
@@ -466,26 +476,73 @@ result could not be encoded; it never reaches stdout).
 
 | Command | Success payload (besides `v`) |
 |---------|-------------------------------|
-| `list` | `agents`: array of `{name, status, branch, uptime_secs, session_created_epoch, url}` |
-| `status` | `name`, `status`, `branch`, `uptime_secs`, `session_created_epoch`, `queried_at`, `url` |
-| `new`, `replay` | `ok`, `agent`, `branch`, `session`, `worktree`, `harness`, `model`, `remote_control`, `prompt` (`delivered` / `failed` / `none`), `warnings` |
+| `list` | `agents`: array of `{name, status, branch, uptime_secs, session_created_epoch, url, idle_since}` |
+| `status` | `name`, `status`, `branch`, `uptime_secs`, `session_created_epoch`, `queried_at`, `url`, `idle_since` |
+| `new`, `replay` | `ok`, `agent`, `branch`, `session`, `worktree`, `harness`, `model`, `remote_control`, `prompt` (`delivered` / `not_submitted` / `failed` / `none`), `warnings`, plus the [base fields](#the-base-branch) |
+| `send` | `ok`, `agent`, `prompt` (`delivered` / `not_submitted`) |
 | `restart` | `ok`, `agent`, `branch`, `session`, `worktree`, `harness`, `model`, `remote_control` |
 | `archive` | `ok`, `agent`, `branch`, `worktree`, `reason`, `warnings` |
 | `destroy` | `ok`, `agent`, `cleaned`: list of `session` / `worktree` / `branch` |
 | `destroy-all` | `ok`, `agents`: names of the destroyed agents |
 | `push` | `ok`, `agent`, `branch`, `remote`, `output` |
-| `pull` | `ok`, `base_path`, `branch`, `force`, `output` |
-| `ship` | `ok`, `agent`, `pr_url` |
+| `pull` | `ok`, `base_path`, `branch`, `force`, `output`; without `--force`, also `base`, `base_sha`, `base_updated` |
+| `ship` | `ok`, `agent`, `pr_url`, `warnings`, plus the [base fields](#the-base-branch) |
 | `put` | `ok`, `agent`, `path` (absolute path of the file on the remote) |
 | `get` | `agent`, `files` (array of `path` relative to the worktree and `bytes`), `dest` (absolute local path, `null` with `--list`) |
 | `wait` | `ok`, `agent`, `status`, or `reason` on timeout |
-| `gc`, `logs`, `diff`, `restart-window` | command-specific fields |
+| `diff` | `agent`, `diff`, `warnings`, plus the [base fields](#the-base-branch) |
+| `git-log` | `agent`, `commits`, `warnings`, plus the [base fields](#the-base-branch) |
+| `gc`, `logs`, `restart-window` | command-specific fields |
+
+`idle_since` in `list` and `status` is when an idle agent went idle, as a UTC
+timestamp such as `2026-11-24T10:31:02Z`, and `null` for an agent that is not
+idle.
 
 `destroy` and `destroy-all` need `--force` with `--json`, since nobody is there
 to answer the confirmation prompt. If they leave anything behind, they fail
 with a `diagnostic` error naming what is left. A `wait` that times out is
 the one failure reported on stdout: `{"ok": false, "reason": "timeout", ...}`
-with exit code 1.
+with exit code 1. `wait --all` prints one line per agent and exits 1 if any of
+them timed out.
+
+`prompt: "not_submitted"` (from `new`, `replay` and `send`) means the prompt
+reached the agent's input box but the harness never took the Enter, even after
+skulk pressed it again. `ok` stays true and the exit code is 0. The agent is
+idle: skulk puts its marker back to `idle`, so `skulk wait` returns at once,
+and the prompt text is still in its input box. To recover:
+
+- Check with `skulk logs <name>`, then attach with `skulk connect <name>` and
+  press Enter.
+- Do not just repeat `skulk send` with the same prompt. It types into the same
+  input box, after the text already there, so the agent would get it twice.
+  Clear the box first (attach and press Ctrl+C in Claude Code).
+- For a new agent, you can also start over: `skulk destroy <name>`, then
+  `skulk new` again or `skulk replay <name>` (stored prompts outlive `destroy`).
+
+### The base branch
+
+`new`, `replay`, `diff`, `git-log` and `ship` first run `git fetch origin
+<default_branch>` in the base clone, then use the commit
+`origin/<default_branch>` points at as the base: new agents branch from it,
+and diffs and logs compare against it. If the fetch fails or takes more than
+15 seconds, the command carries on with the last fetched
+`origin/<default_branch>` and adds a warning. It never falls back to the local
+branch. Any fetch attempt from the last 30 seconds, failed or not, is reused
+along with its warning, so `diff --stat` then `diff` fetches once, and an
+unreachable origin costs one timeout rather than one per command.
+
+While at it, they fast-forward the base clone's local `<default_branch>` when
+it is behind. They leave it alone, with a warning, when it has commits of its
+own, has uncommitted changes while checked out, is checked out in another
+worktree, or does not exist. Updates are serialized per base clone with
+`flock`, or a lock directory where `flock` is missing (macOS); while another
+command holds the lock, the update is skipped silently. `skulk pull` does the
+same, but always fetches, waits for the lock, and fails instead of warning.
+
+The base fields in JSON results are `base` (the ref used, e.g.
+`"origin/main"`), `base_sha` (the commit it pointed at), and `base_updated`
+(`{"from": "<sha>", "to": "<sha>"}` when the local branch was fast-forwarded,
+otherwise `null`). Warnings go in `warnings`, and on stderr in human mode.
 
 ### Health checks (`skulk doctor`)
 
@@ -510,8 +567,8 @@ tmux, the worktrees and the Stop/`UserPromptSubmit` marker files every second
 (or as soon as a marker changes, when `inotifywait` is installed).
 
 ```json
-{"v":1,"ts":"2026-11-24T10:31:02Z","type":"snapshot","agents":[{"name":"fix-bug","state":"working","url":null}]}
-{"v":1,"ts":"2026-11-24T10:33:40Z","type":"idle_state","agent":"fix-bug","from":"working","to":"idle","url":null}
+{"v":1,"ts":"2026-11-24T10:31:02Z","type":"snapshot","agents":[{"name":"fix-bug","state":"working","url":null,"idle_since":null}]}
+{"v":1,"ts":"2026-11-24T10:33:40Z","type":"idle_state","agent":"fix-bug","from":"working","to":"idle","url":null,"idle_since":"2026-11-24T10:33:39Z"}
 {"v":1,"ts":"2026-11-24T10:35:12Z","type":"agent.created","agent":"auth-refactor","state":"working","url":null}
 {"v":1,"ts":"2026-11-24T10:50:00Z","type":"agent.gone","agent":"explore","reason":"archived"}
 {"v":1,"ts":"2026-11-24T10:50:30Z","type":"heartbeat"}
@@ -520,6 +577,9 @@ tmux, the worktrees and the Stop/`UserPromptSubmit` marker files every second
 - `snapshot` comes first and lists every agent, archived ones as `stopped`.
 - `state` is `working`, `idle` or `stopped`. `url` is the app URL from
   `url_file`, or `null`.
+- `idle_since` (in `snapshot` and `idle_state`) is when the agent went idle,
+  in UTC: the time its idle marker was last written. It is `null` unless the
+  state is `idle`.
 - `agent.created` waits until the new agent's session is up, so it doesn't
   flash as `stopped`. A worktree that has no session after 5s is announced
   as `stopped`.
